@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <system_error>
 #include <functional>
 #include <chrono>
@@ -252,13 +253,13 @@ class MgrApp : public rex::ReXApp {
           std::fclose(f);
         }
       }
-      REXLOG_INFO("[switch2] build s2.79; mgr.toml: {}", first);
+      REXLOG_INFO("[switch2] build t1.08 (title update 0.0.4.4); mgr.toml: {}", first);
       // What the kept settings ended up as, the built-in values and mgr.toml's together.
       std::string kept;
-      for (const char* key : {"renut_fsr_light", "banjo_prewarm_threads", "banjo_background_compile_core",
+      for (const char* key : {"mgr_cut_trial", "mgr_deep_profile", "mgr_indirect_mode", "mgr_world_ab", "mgr_player_probe", "mgr_cpu_probe", "renut_fsr_light", "banjo_prewarm_threads", "banjo_background_compile_core",
                               "renut_frames_ahead", "renut_merged_constant_binds", "renut_vertex_base_push",
                               "renut_float_dedupe", "renut_vk_barrier_lean", "renut_vs_output_trim",
-                              "mgr_havok_skip_piece_pairs", "mgr_cut_split", "mgr_filter_once", "mgr_cut_spread", "mgr_cut_fast_ears", "mgr_cut_fast_links",
+                              "mgr_havok_skip_piece_pairs", "mgr_cut_split", "mgr_filter_once", "mgr_add_once", "mgr_hit_filter", "mgr_cut_spread", "mgr_cut_fast_ears", "mgr_cut_fast_links",
                               "renut_shadow_skip_debris", "mgr_shadow_skip_debris_entries", "renut_skip_debris_prepass",
                               "mgr_skip_debris_prepass_entries", "mgr_native_memcpy", "mgr_native_trig",
                               "kernel_critsec_barging", "kernel_critsec_spin"})
@@ -519,6 +520,74 @@ class MgrApp : public rex::ReXApp {
 
   // Without --game_data_root, look for game_root/ or assets/game_root/ next to the executable or in a parent folder.
   void OnConfigurePaths(rex::PathConfig& paths) override {
+    FindGameFolder(paths);
+    UseTitleUpdate(paths);
+  }
+
+  // This build is the code of the title update (0.0.4.4): it needs update/ next to game_root (default.xexp and
+  // patch_data/, the content of the update's package). Its saves live in their own folder, started from a copy of the
+  // base game's, so that the base build's are never written.
+  static void UseTitleUpdate(rex::PathConfig& paths) {
+    std::error_code ec;
+    if (paths.update_data_root.empty())
+      paths.update_data_root = paths.game_data_root.parent_path() / "update";
+    if (!std::filesystem::is_regular_file(paths.update_data_root / "default.xexp", ec)) {
+      // The base game's data with this code would run wild: the missing file becomes the "does not exist" message.
+      paths.game_data_root = paths.update_data_root / "default.xexp";
+      return;
+    }
+    const auto base = paths.user_data_root;
+    if (base.empty() || base.filename() == "mgr-dlc")
+      return;
+    paths.user_data_root = base.parent_path() / "mgr-dlc";
+    // mgr-dlc can already be there with the DLC in it: the saves are the folders of the profiles (not 0000000000000000).
+    // File by file with stdio: std::filesystem::copy leaves an empty file and stops here (t1.02, an empty GameData_00).
+    // A save already there is kept, unless it is such an empty one.
+    for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
+      const auto name = entry.path().filename();
+      std::error_code err;
+      if (!entry.is_directory(err) || name == "cache" || name == "0000000000000000") continue;
+      for (std::filesystem::recursive_directory_iterator it(entry.path(), err), end; !err && it != end; it.increment(err)) {
+        std::error_code e2;
+        if (!it->is_regular_file(e2)) continue;
+        const auto to = paths.user_data_root / name / it->path().lexically_relative(entry.path());
+        const auto size = std::filesystem::file_size(it->path(), e2);
+        if (e2 || !size) continue;
+        const auto there = std::filesystem::file_size(to, e2);
+        if (!e2 && there) continue;
+        std::filesystem::create_directories(to.parent_path(), e2);
+        CopySaveFile(it->path().string(), to.string(), size);
+      }
+    }
+  }
+
+  // Through a temporary name: a copy cut short is never taken for a save.
+  static bool CopySaveFile(const std::string& from, const std::string& to, uint64_t size) {
+    const std::string part = to + ".part";
+    uint64_t done = 0;
+    bool ok = false;
+    if (FILE* in = std::fopen(from.c_str(), "rb")) {
+      if (FILE* out = std::fopen(part.c_str(), "wb")) {
+        std::vector<char> buffer(64 * 1024);
+        ok = true;
+        while (const size_t n = std::fread(buffer.data(), 1, buffer.size(), in)) {
+          if (std::fwrite(buffer.data(), 1, n, out) != n) { ok = false; break; }
+          done += n;
+        }
+        if (std::fclose(out) != 0) ok = false;
+      }
+      std::fclose(in);
+    }
+    ok = ok && done == size;
+    if (ok) {
+      std::remove(to.c_str());
+      ok = std::rename(part.c_str(), to.c_str()) == 0;
+    }
+    if (!ok) std::remove(part.c_str());
+    return ok;
+  }
+
+  static void FindGameFolder(rex::PathConfig& paths) {
     if (!paths.game_data_root.empty()) {
       return;
     }

@@ -38,6 +38,14 @@ def repair(text, image):
         def conditional(m):
             nonlocal changes
             origin, target = int(m[1],16), int(m[2],16)
+            # A shared `li r3,n; blr` tail left in the other half of a split leaf (0.0.4.4: sub_82CFB980, "is this a
+            # player", whose update added Pl1400 and Pl1500): emitted in place, from the image's own words.
+            insn = word(image, origin); disp = insn & 0xFFFC; disp -= 0x10000 if disp & 0x8000 else 0
+            if (insn >> 26 == 16 and not insn & 3 and origin + disp == target
+                    and word(image, target) >> 16 == 0x3860 and word(image, target + 4) == 0x4E800020):
+                value = word(image, target) & 0xFFFF
+                changes += 1
+                return f'{{ ctx.r3.s64 = {value - 0x10000 if value & 0x8000 else value}; return; }}'
             if origin not in (0x82EEF464, 0x82EEF468, 0x82EEF540) or target not in labels:
                 raise ValueError(f'Unverified conditional {origin:08X}')
             insn = word(image, origin)

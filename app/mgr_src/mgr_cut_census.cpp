@@ -1,8 +1,8 @@
 // Diagnostic (--mgr_cut_census=true): what Blade Mode's mesh cutting costs.
 //
 // Test U (2026-12-15): the 20-30 fps drops when cutting a character (few draws) came from one game worker thread
-// running the cut job: sub_82BF0CF0 (next to the "CutModel" / "CutParts" / "CUT WORK" code) dispatches to the
-// functions hooked here; sub_82C83E68 and below (sub_82C7F480, sub_82C825B0, sub_82C8EA50) held most of its time.
+// running the cut job: sub_82C241D0 (next to the "CutModel" / "CutParts" / "CUT WORK" code) dispatches to the
+// functions hooked here; sub_82CC1768 and below (sub_82CBCD80, sub_82CBFEB0, sub_82CCBBC0) held most of its time.
 // Each call of a stage is timed; calls over 8 ms are logged on their own, and every 10 s a summary per stage.
 #include <algorithm>
 #include <atomic>
@@ -24,24 +24,24 @@
 #include <rex/system/xmemory.h>
 
 REXCVAR_DEFINE_BOOL(mgr_cut_census, false, "MGR/Diagnostics",
-                    "Diagnostic: time Blade Mode's mesh cut job (sub_82BF0CF0's stages); log calls over 8 ms and a "
+                    "Diagnostic: time Blade Mode's mesh cut job (sub_82C241D0's stages); log calls over 8 ms and a "
                     "summary every 10 s")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// Test V (2026-12-15): a cut's time is the triangulation of its cap (the flat face the cut leaves), sub_82C83E68: ear
+// Test V (2026-12-15): a cut's time is the triangulation of its cap (the flat face the cut leaves), sub_82CC1768: ear
 // clipping over a linked list of the cap's outline (16-byte nodes: prev, next, index, removed). Each ear candidate is
-// checked by sub_82C7F480 against EVERY other vertex still in the list, so a head cut into many pieces (outlines of
+// checked by sub_82CBCD80 against EVERY other vertex still in the list, so a head cut into many pieces (outlines of
 // hundreds of vertices) costs O(n^2)-O(n^3): one cut took 69.6 ms. The answer of that check only says whether any
 // vertex lies in the candidate triangle, so asking only the vertices near the triangle (a grid over the outline, built
 // once a triangulation) gives the same answer: the same vertices are tested the same way (the game's own inside test,
-// sub_82C7DB68, is called for each), only the far ones are left out. 1 = on, 2 = both ways, the game's answer kept,
+// sub_82CBB468, is called for each), only the far ones are left out. 1 = on, 2 = both ways, the game's answer kept,
 // differences counted in the [cut] summary.
 REXCVAR_DEFINE_INT32(mgr_cut_fast_ears, 0, "MGR",
                      "Blade Mode cut caps: the ear test of the cap triangulation asks only the outline vertices near "
                      "the triangle (grid). 0 off, 1 on, 2 verify against the game's own test")
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// Test W2 (2026-12-15): with the caps' ear test fast, the other half of a cut's time is sub_82C84878 -> sub_82C83D68
-// -> sub_82C825B0, which chains the cut's segments into outlines: for each free end of each segment, sub_82C7FD90
+// Test W2 (2026-12-15): with the caps' ear test fast, the other half of a cut's time is sub_82CC2178 -> sub_82CC1668
+// -> sub_82CBFEB0, which chains the cut's segments into outlines: for each free end of each segment, sub_82CBD690
 // looks through every later segment for the nearest free end (squared distance, the last of equal ones kept) and
 // links the two. A grid over the ends, searched ring by ring until no unvisited cell can hold a nearer end, gives the
 // same end. Same values as mgr_cut_fast_ears.
@@ -60,8 +60,8 @@ struct Stage {
   std::atomic<uint64_t> calls{0}, ns{0}, max_ns{0}, over8{0};
 };
 enum { kStage853F8, kStage84878, kStage84A80, kStage84828, kStage83C18, kStage83E68, kStageCount };
-Stage g_stages[kStageCount] = {{"sub_82C853F8"}, {"sub_82C84878"}, {"sub_82C84A80"},
-                               {"sub_82C84828"}, {"sub_82C83C18"}, {"sub_82C83E68"}};
+Stage g_stages[kStageCount] = {{"sub_82CC2CF8"}, {"sub_82CC2178"}, {"sub_82CC2380"},
+                               {"sub_82CC2128"}, {"sub_82CC1518"}, {"sub_82CC1768"}};
 thread_local int t_depth = 0;  // nesting, so a long inner stage is not logged twice under its caller
 
 bool On() {
@@ -187,13 +187,13 @@ void BuildGrid(const uint8_t* base, uint32_t mesh, uint32_t cur) {
   g.unusable = false;
 }
 
-// sub_82C7F480's answer (1 = no other outline vertex in the triangle, an ear), from the vertices near it. Returns -1
+// sub_82CBCD80's answer (1 = no other outline vertex in the triangle, an ear), from the vertices near it. Returns -1
 // when it cannot answer (the game's loop is run instead).
 int FastEar(PPCContext& ctx, uint8_t* base, uint32_t mesh, uint32_t ear, uint32_t cur);
 
 }  // namespace
 
-REX_EXTERN(__imp__sub_82C7DB68);
+REX_EXTERN(__imp__sub_82CBB468);
 
 namespace {
 
@@ -205,7 +205,7 @@ int FastEar(PPCContext& ctx, uint8_t* base, uint32_t mesh, uint32_t ear, uint32_
   const uint32_t cur_a = nodes + cur * 16;
   const uint32_t next = L32(base, cur_a + 4), prev = L32(base, cur_a + 0);
   if (L32(base, nodes + next * 16 + 4) == prev) return 1;  // three vertices left: the game answers 1 too
-  // The triangle's inside test uses two edge planes (sub_82C7F5B0) with no y: a cap in the xz plane. Anything else
+  // The triangle's inside test uses two edge planes (sub_82CBCEB0) with no y: a cap in the xz plane. Anything else
   // (a degenerate edge gives (0, 1, 0)) goes to the game.
   const float p0y = LF(base, ear + 4), p1y = LF(base, ear + 20);
   if (p0y != 0.0f || p1y != 0.0f) return -1;
@@ -251,7 +251,7 @@ int FastEar(PPCContext& ctx, uint8_t* base, uint32_t mesh, uint32_t ear, uint32_
     ++asked;
     ctx.r3.u64 = ear;
     ctx.r4.u64 = pa;
-    __imp__sub_82C7DB68(ctx, base);
+    __imp__sub_82CBB468(ctx, base);
     return ctx.r3.u32 != 0;
   };
   int answer = 1;
@@ -271,7 +271,7 @@ int FastEar(PPCContext& ctx, uint8_t* base, uint32_t mesh, uint32_t ear, uint32_
 }
 
 // ---- mgr_cut_fast_links ----
-// sub_82C7FD90's state (r3): +0 positions (vec4), +8 segments (28 bytes: linked segment for end 0 and 1, linked end
+// sub_82CBD690's state (r3): +0 positions (vec4), +8 segments (28 bytes: linked segment for end 0 and 1, linked end
 // for end 0 and 1 (-1 = free), point index of end 0 and 1, flag), +12 segment count.
 struct LinkGrid {
   bool valid = false, unusable = false;
@@ -340,7 +340,7 @@ inline double GameDist2(float ax, float ay, float az, float bx, float by, float 
   return double(float(std::fma(double(dy), double(dy), xx)));
 }
 
-// The end sub_82C7FD90 would link segment i's end s to: (segment << 1 | end), or -1 for none; -2 if it cannot tell.
+// The end sub_82CBD690 would link segment i's end s to: (segment << 1 | end), or -1 for none; -2 if it cannot tell.
 int64_t FastLink(const uint8_t* base, uint32_t state, uint32_t i, uint32_t s) {
   LinkGrid& g = t_links;
   if (!g.valid || g.state != state || g.segs != L32(base, state + 8) || g.count != L32(base, state + 12))
@@ -393,28 +393,28 @@ int64_t FastLink(const uint8_t* base, uint32_t state, uint32_t i, uint32_t s) {
   REX_EXTERN(__imp__##fn);                                          \
   REX_HOOK_RAW(fn) { Timed(stage, ctx, [&] { __imp__##fn(ctx, base); }); }
 
-MGR_CUT_HOOK(sub_82C853F8, kStage853F8)
-MGR_CUT_HOOK(sub_82C84878, kStage84878)
-MGR_CUT_HOOK(sub_82C84A80, kStage84A80)
-MGR_CUT_HOOK(sub_82C84828, kStage84828)
-MGR_CUT_HOOK(sub_82C83C18, kStage83C18)
-REX_EXTERN(__imp__sub_82C83E68);
-REX_HOOK_RAW(sub_82C83E68) {
+MGR_CUT_HOOK(sub_82CC2CF8, kStage853F8)
+MGR_CUT_HOOK(sub_82CC2178, kStage84878)
+MGR_CUT_HOOK(sub_82CC2380, kStage84A80)
+MGR_CUT_HOOK(sub_82CC2128, kStage84828)
+MGR_CUT_HOOK(sub_82CC1518, kStage83C18)
+REX_EXTERN(__imp__sub_82CC1768);
+REX_HOOK_RAW(sub_82CC1768) {
   if (On()) {  // test AB: where the cut's positions (+0) and cap indices (+36) are, by MB
     const uint32_t mesh = ctx.r3.u32;
     std::lock_guard lock(g_region_mutex);
     ++g_regions[(uint64_t(L32(base, mesh + 0) >> 20) << 32) | (L32(base, mesh + 36) >> 20)];
   }
   t_grid.valid = false;  // a new triangulation: the grid is built at its first ear test
-  Timed(kStage83E68, ctx, [&] { __imp__sub_82C83E68(ctx, base); });
+  Timed(kStage83E68, ctx, [&] { __imp__sub_82CC1768(ctx, base); });
   t_grid.valid = false;
 }
 
-REX_EXTERN(__imp__sub_82C7F480);
-REX_HOOK_RAW(sub_82C7F480) {
+REX_EXTERN(__imp__sub_82CBCD80);
+REX_HOOK_RAW(sub_82CBCD80) {
   static const int mode = REXCVAR_GET(mgr_cut_fast_ears);
   if (mode == 0) {
-    __imp__sub_82C7F480(ctx, base);
+    __imp__sub_82CBCD80(ctx, base);
     return;
   }
   const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
@@ -425,7 +425,7 @@ REX_HOOK_RAW(sub_82C7F480) {
     ctx.r3.u64 = r3;
     ctx.r4.u64 = r4;
     ctx.r5.u64 = r5;
-    __imp__sub_82C7F480(ctx, base);
+    __imp__sub_82CBCD80(ctx, base);
     if (fast >= 0) (int(ctx.r3.u32 != 0) == fast ? g_verify_same : g_verify_diff).fetch_add(1);
     return;
   }
@@ -433,18 +433,18 @@ REX_HOOK_RAW(sub_82C7F480) {
 }
 
 
-REX_EXTERN(__imp__sub_82C825B0);
-REX_HOOK_RAW(sub_82C825B0) {
+REX_EXTERN(__imp__sub_82CBFEB0);
+REX_HOOK_RAW(sub_82CBFEB0) {
   t_links.valid = false;  // new segments: the grid is built at the first search
-  __imp__sub_82C825B0(ctx, base);
+  __imp__sub_82CBFEB0(ctx, base);
   t_links.valid = false;
 }
 
-REX_EXTERN(__imp__sub_82C7FD90);
-REX_HOOK_RAW(sub_82C7FD90) {
+REX_EXTERN(__imp__sub_82CBD690);
+REX_HOOK_RAW(sub_82CBD690) {
   static const int mode = REXCVAR_GET(mgr_cut_fast_links);
   if (mode == 0) {
-    __imp__sub_82C7FD90(ctx, base);
+    __imp__sub_82CBD690(ctx, base);
     return;
   }
   const uint32_t state = ctx.r3.u32, i = ctx.r4.u32, s = ctx.r5.u32;
@@ -452,7 +452,7 @@ REX_HOOK_RAW(sub_82C7FD90) {
   const int64_t fast = s <= 1 ? FastLink(base, state, i, s) : -2;
   if (fast == -2 || mode == 2) {
     if (fast == -2) g_link_fallback.fetch_add(1, std::memory_order_relaxed);
-    __imp__sub_82C7FD90(ctx, base);
+    __imp__sub_82CBD690(ctx, base);
     if (fast != -2) {
       const uint32_t segs = L32(base, state + 8), rec = segs + i * 28;
       const int64_t game = ctx.r3.u32 ? int64_t(L32(base, rec + s * 4) << 1 | (L32(base, rec + 8 + s * 4) & 1)) : -1;

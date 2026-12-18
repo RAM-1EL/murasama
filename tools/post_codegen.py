@@ -136,6 +136,7 @@ def main():
     if optimised:
         for tree in trees:
             run(tool('leaf_locals.py'), '--gen', os.path.join(gen, tree))
+        run(tool('mgr_indirect.py'), os.path.join(gen, 'default'))
     if scratch:
         print(f'post_codegen: {flavor} codegen steps done on {gen}')
         return

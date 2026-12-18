@@ -41,8 +41,8 @@ for path in (GEN / 'default').glob('*_recomp.*.cpp'):
         owner = bisect.bisect_right(starts, branch.start()) - 1
         if owner >= 0:
             halts.setdefault(heads[owner][1], []).append(f'0x{addr:08X}')
-    if 'DEFINE_REX_FUNC(sub_825B4070) {' in text:
-        body = text.split('DEFINE_REX_FUNC(sub_825B4070) {', 1)[1].split('\n}\n', 1)[0]
+    if 'DEFINE_REX_FUNC(sub_825D10A8) {' in text:
+        body = text.split('DEFINE_REX_FUNC(sub_825D10A8) {', 1)[1].split('\n}\n', 1)[0]
         oracle = hashlib.sha256(('void OriginalFilter(PPCContext& ctx, uint8_t* base) {' + body + '\n}\n').encode()).hexdigest()
 record = dict(identical_mtimes_restored=same, changed_files=changed,
               wwise_oracle_sha256=oracle, guest_halts=halts)

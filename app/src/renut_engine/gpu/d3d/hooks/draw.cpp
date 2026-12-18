@@ -599,28 +599,28 @@ void QueueHostResolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_tex
 
 }  // namespace
 
-BANJO_RENUT_HOOK_SHARED(sub_826BC928, D3DDevice_DrawVertices_hook);  // D3DDevice_DrawVertices [0x8222C7A0]
-BANJO_RENUT_HOOK_SHARED(sub_826BCD40, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices [0x826567C8]
+BANJO_RENUT_HOOK_SHARED(sub_826D97A8, D3DDevice_DrawVertices_hook);  // D3DDevice_DrawVertices [0x8222C7A0]
+BANJO_RENUT_HOOK_SHARED(sub_826D9BC0, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices [0x826567C8]
 // MGR XDK 21173 has no separately linked DrawVerticesUP wrapper in this image.
 // Its BeginVertices entry is intercepted below; do not install a hook at an SA2 address.
-BANJO_RENUT_HOOK(sub_826BC468, D3DDevice_BeginVertices_hook);  // D3DDevice_BeginVertices [0x8222CC50]
+BANJO_RENUT_HOOK(sub_826D92E8, D3DDevice_BeginVertices_hook);  // D3DDevice_BeginVertices [0x8222CC50]
 
 // MGR's SetViewport, SetScissorRect and target setters reach this writer.
 // Its untiled path writes the three registers directly to the ring, without
 // keeping the WindowPacket shadow reNut reads. Mirror those exact values.
-BANJO_RENUT_HOOK_RAW(sub_826B5FC8) {
+BANJO_RENUT_HOOK_RAW(sub_826D2E48) {
   const u32 device = ctx.r3.u32;
   const u32 words[] = {0u,
       ((ctx.r5.u32 << 16) & 0x3FFF0000u) | (ctx.r4.u32 & 0x3FFFu),
       ((ctx.r7.u32 << 16) & 0x3FFF0000u) | (ctx.r6.u32 & 0x3FFFu)};
   if (auto *packet = GuestPtr<be_u32>(device + native::off::WindowOffset))
     for (u32 i = 0; i < 3; ++i) packet[i] = words[i];
-  __imp__sub_826B5FC8(ctx, base);
+  __imp__sub_826D2E48(ctx, base);
 }
 
 // void D3DDevice_ClearF(D3DDevice*, DWORD Flags, const D3DRECT *pRect, const D3DVECTOR4 *pColor, float Z,
 //     DWORD Stencil) [sub_826BC260; N&B 0x822811A0]: Z in f1 (r7's slot), Stencil in r8.
-BANJO_RENUT_HOOK_RAW(sub_826BC260) {
+BANJO_RENUT_HOOK_RAW(sub_826D90E0) {
   const u32 device = ctx.r3.u32, flags = ctx.r4.u32, rect_va = ctx.r5.u32, color_va = ctx.r6.u32;
   ClearRect rect;
   const bool has_rect = rect_va && ReadRect(rect_va, rect);
@@ -628,7 +628,7 @@ BANJO_RENUT_HOOK_RAW(sub_826BC260) {
   if (color_va)
     ReadVector4(color_va, color);
   QueueHostClear(device, flags, has_rect ? &rect : nullptr, color, float(ctx.f1.f64), ctx.r8.u32);
-  __imp__sub_826BC260(ctx, base);
+  __imp__sub_826D90E0(ctx, base);
 }
 
 // void D3DDevice_Resolve(D3DDevice*, DWORD Flags, const D3DRECT *pSourceRect, D3DBaseTexture *pDestTexture,
@@ -637,7 +637,7 @@ BANJO_RENUT_HOOK_RAW(sub_826BC260) {
 // ClearStencil and pParameters in the caller's argument words at +92 and +100 (sub_826BB0D0 reads them there). Every
 // resolve of SA2 comes here: the game's, the Present's and Direct3D's own (sub_825645A0, the core, has no other
 // caller).
-BANJO_RENUT_HOOK_RAW(sub_826BB0D0) {
+BANJO_RENUT_HOOK_RAW(sub_826D7F50) {
   const u32 device = ctx.r3.u32, flags = ctx.r4.u32, rect_va = ctx.r5.u32, dest_texture = ctx.r6.u32;
   const u32 point_va = ctx.r7.u32, dest_level = ctx.r8.u32, dest_slice = ctx.r9.u32, color_va = ctx.r10.u32;
   const u32 clear_stencil = LoadU32(ctx.r1.u32 + 92);
@@ -650,5 +650,5 @@ BANJO_RENUT_HOOK_RAW(sub_826BB0D0) {
   }
   QueueHostResolve(device, flags, has_rect ? &rect : nullptr, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                    color_va, float(ctx.f1.f64), clear_stencil);
-  __imp__sub_826BB0D0(ctx, base);
+  __imp__sub_826D7F50(ctx, base);
 }

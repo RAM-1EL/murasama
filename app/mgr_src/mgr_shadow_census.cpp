@@ -1,10 +1,10 @@
 // Diagnostic (--mgr_shadow_census=true): what the game's own code spends on the cut pieces' shadow map draws.
 //
 // Test AD (2026-12-15): renut_shadow_skip_debris drops the pieces' shadow map draws on the game's thread before our
-// capture, but the game still prepares each one. Its render list loop (sub_82C05640) draws an entry through
-// sub_82C04ED8 (r3 = the entry: +0 its model, whose +168 is the primitive list and +172 the mesh), which sets up the
-// material (sub_82C04948, the submit thread's hottest function) and then each subset (sub_82BFE048 -> sub_82BFA9C8
-// geometry, sub_82793A98 the draw). This counts, every 10 s, the entries drawn into the shadow map (the device's
+// capture, but the game still prepares each one. Its render list loop (sub_82C38B38) draws an entry through
+// sub_82C38418 (r3 = the entry: +0 its model, whose +168 is the primitive list and +172 the mesh), which sets up the
+// material (sub_82C37E88, the submit thread's hottest function) and then each subset (sub_82C31578 -> sub_82C2DEC8
+// geometry, sub_827B0A80 the draw). This counts, every 10 s, the entries drawn into the shadow map (the device's
 // render target 0 and depth stencil those the render thread last saw the 1024x1024 shadow map with) by the top
 // nibble of their primitive list, mesh and the index buffer header the device has after them (0xE = the dynamic pool
 // of the cut pieces), with the time spent in them, and the other passes' entries.
@@ -26,7 +26,7 @@
 #include <rex/system/xmemory.h>
 
 REXCVAR_DEFINE_BOOL(mgr_shadow_census, false, "MGR/Diagnostics",
-                    "Diagnostic: every 10 s, the game's shadow map entries (sub_82C04ED8) by where their buffers are, "
+                    "Diagnostic: every 10 s, the game's shadow map entries (sub_82C38418) by where their buffers are, "
                     "and the time spent in them")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
@@ -43,8 +43,8 @@ REXCVAR_DEFINE_INT32(mgr_shadow_skip_debris_entries, 0, "MGR",
 
 // Switch 2 (2026-12-15, fix 2 of the pieces' depth-only pass, test AK: their colour draws test and write depth
 // themselves, GEQUAL, so the depth-only draws before them are redundant; renut_skip_debris_prepass drops them only
-// after the game has prepared them). The render list loop sub_82C05640 is reached from five pass functions
-// (sub_82C05918, sub_82C05770, sub_82C057F0, sub_82C056E0, sub_82C2F4D0), which the hooks below number 1-5. An entry
+// after the game has prepared them). The render list loop sub_82C38B38 is reached from five pass functions
+// (sub_82C38E10, sub_82C38C68, sub_82C38CE8, sub_82C38BD8, sub_82C62E98), which the hooks below number 1-5. An entry
 // that draws a piece without a pixel shader (index buffer in 0xExxxxxxx, no pixel shader set after it) is remembered by
 // its pass, model, primitive list and mesh; once seen so in 3 frames, and never with a pixel shader under the same key,
 // it is left out whole. A key seen drawing a piece with a pixel shader is never left out. Forgotten every 10 s.
@@ -65,7 +65,7 @@ inline uint32_t L32(const uint8_t* base, uint32_t a) {
   return __builtin_bswap32(v);
 }
 
-constexpr uint32_t kDeviceGlobal = 0x83733A08;  // the game's D3D device pointer (sub_8278DFC8)
+constexpr uint32_t kDeviceGlobal = 0x83ACD818;  // the game's D3D device pointer (sub_827AAFA8)
 constexpr uint32_t kDeviceIndexBuffer = 12812, kDeviceRenderTarget0 = 12816, kDeviceDepthStencil = 12832;
 constexpr uint32_t kDevicePixelShader = 13068;
 
@@ -118,13 +118,13 @@ uint32_t g_debris_seen_epoch = 0;           // under g_debris_mutex
 
 }  // namespace
 
-REX_EXTERN(__imp__sub_82C04ED8);
-REX_HOOK_RAW(sub_82C04ED8) {
+REX_EXTERN(__imp__sub_82C38418);
+REX_HOOK_RAW(sub_82C38418) {
   static const bool on = REXCVAR_GET(mgr_shadow_census);
   static const int skip = REXCVAR_GET(mgr_shadow_skip_debris_entries);
   static const int prepass_on = REXCVAR_GET(mgr_skip_debris_prepass_entries);
   if (!on && !skip && !prepass_on) {
-    __imp__sub_82C04ED8(ctx, base);
+    __imp__sub_82C38418(ctx, base);
     return;
   }
   const uint32_t entry = ctx.r3.u32;
@@ -161,7 +161,7 @@ REX_HOOK_RAW(sub_82C04ED8) {
     }
   }
   const auto t0 = std::chrono::steady_clock::now();
-  __imp__sub_82C04ED8(ctx, base);
+  __imp__sub_82C38418(ctx, base);
   const uint64_t ns = uint64_t(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
   const uint32_t ib = device ? L32(base, device + kDeviceIndexBuffer) : 0;
@@ -258,7 +258,7 @@ void MgrShadowCensusTick() {
   g_frames = 0;
 }
 
-// mgr_skip_debris_prepass_entries: the pass functions that run the render list loop (sub_82C05640), numbered.
+// mgr_skip_debris_prepass_entries: the pass functions that run the render list loop (sub_82C38B38), numbered.
 #define MGR_PASS_HOOK(fn, n)                                       \
   REX_EXTERN(__imp__##fn);                                         \
   REX_HOOK_RAW(fn) {                                               \
@@ -272,8 +272,8 @@ void MgrShadowCensusTick() {
     __imp__##fn(ctx, base);                                        \
     t_pass = saved;                                                \
   }
-MGR_PASS_HOOK(sub_82C05918, 1)
-MGR_PASS_HOOK(sub_82C05770, 2)
-MGR_PASS_HOOK(sub_82C057F0, 3)
-MGR_PASS_HOOK(sub_82C056E0, 4)
-MGR_PASS_HOOK(sub_82C2F4D0, 5)
+MGR_PASS_HOOK(sub_82C38E10, 1)
+MGR_PASS_HOOK(sub_82C38C68, 2)
+MGR_PASS_HOOK(sub_82C38CE8, 3)
+MGR_PASS_HOOK(sub_82C38BD8, 4)
+MGR_PASS_HOOK(sub_82C62E98, 5)

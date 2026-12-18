@@ -972,7 +972,7 @@ void DumpAllStacks(const char* why) {
         }
 }
 
-// The tight watch: a thread spinning on core 5 (free at boot) follows the pointer MGR keeps at 0x83664BF0 (the
+// The tight watch: a thread spinning on core 5 (free at boot) follows the pointer MGR keeps at 0x83A022F0 (the
 // object whose critical section the main thread blocks on, sub_825550A8 -> sub_82589268): when it is set, the
 // section's words; then the moment they change, every thread's stack, within microseconds of the write.
 extern "C" const uint8_t* RexSwitchWatchedCs(uint32_t* guest);
@@ -997,7 +997,7 @@ void TightWatchMain(void*) {
       for (int i = 0; i < 7; ++i) first[i] = reinterpret_cast<const volatile uint32_t*>(cs)[i];
       char line[200];
       std::snprintf(line, sizeof(line),
-                    "tight watch: [83664BF0] = %08X, its critical section: %08X %08X %08X %08X lock %08X recursion "
+                    "tight watch: [83A022F0] = %08X, its critical section: %08X %08X %08X %08X lock %08X recursion "
                     "%08X owner %08X",
                     guest, first[0], first[1], first[2], first[3], first[4], first[5], first[6]);
       RexBootMark(line);
@@ -1029,7 +1029,7 @@ void TightWatchMain(void*) {
                   w[1], w[2], w[3], w[4], w[5], w[6]);
     RexBootMark(line);
   } else {
-    RexBootMark("tight watch: 30 s, [83664BF0] never set");
+    RexBootMark("tight watch: 30 s, [83A022F0] never set");
   }
 }
 }  // namespace
@@ -1037,7 +1037,7 @@ void TightWatchMain(void*) {
 extern "C" void RexSwitchNoteCsInit(void* /*host*/, uint32_t /*guest*/) {}
 
 namespace {
-// MGR's main thread blocks on the critical section kept at 0x83664BF0, found zeroed after its initialisation. Every
+// MGR's main thread blocks on the critical section kept at 0x83A022F0, found zeroed after its initialisation. Every
 // profiler step (1 ms during the first seconds) looks at it: once initialised (first byte 1, an event header), the
 // moment its header turns to 0 every thread's stack is taken, with the writer likely still in the act.
 extern "C" const uint8_t* RexSwitchWatchedCs(uint32_t* guest);

@@ -1,12 +1,12 @@
 // Switch 2 (2026-12-16, mgr_cut_steps): where the game's own share of a cut goes.
 //
-// sub_828FBF68 takes each model being cut and runs sub_82BF26B8, which does one of its 22 steps (the number is at +24 of
+// sub_8291B8C0 takes each model being cut and runs sub_82C25B98, which does one of its 22 steps (the number is at +24 of
 // the cut object). It stays on one thread (it writes the game's global data) and costs up to 2 ms a frame in a Blade Mode,
 // 6 ms in the worst ones (tests BI and BJ). With the key on it runs as the copy below, with a clock around each step and
 // around the functions under them; every 10 s the log gets each step's and each function's calls, time and longest call,
 // and the frame that spent the most there. The functions' times contain those of the functions they call.
 //
-// Test BK: the last step is 3/4 of it, and the long frames are ONE call of sub_82BABC98 (a game object made for a
+// Test BK: the last step is 3/4 of it, and the long frames are ONE call of sub_82BDE4E8 (a game object made for a
 // piece) of 6-7 ms, spent in none of the functions timed here. So with the key on (s2.77) the log also gets each such
 // call over kSlowMs: the object's type id and name (the game's own table), its time, and the cutting thread's stacks
 // read every 0.25 ms while it lasts (pause, read, resume, as sdk/src/ui/switch_perf.cpp does).
@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include "mgr_bs.h"
+#include "mgr_bt.h"
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -31,12 +33,17 @@ extern "C" void _start(void);
 #include <chrono>
 #endif
 
+REXCVAR_DEFINE_INT32(mgr_cut_trial, 0, "MGR/Diagnostics",
+                     "BT: 0 off, 1 measure original, 2 ABBA cut admission per burst")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(mgr_cut_steps, false, "MGR/Diagnostics",
-                    "The log gets every 10 s what each step of a cut costs on the game's thread (sub_82BF26B8)")
+                    "The log gets every 10 s what each step of a cut costs on the game's thread (sub_82C25B98)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Test BM (2026-12-16): the longest frame left (33 ms) had 17 ms of cuts, seven models reaching the last step together:
-// that step makes the game objects of all their pieces, ~1.2 ms each. The steps go two a frame (sub_828FBFE0 runs the
+// that step makes the game objects of all their pieces, ~1.2 ms each. The steps go two a frame (sub_8291B938 runs the
 // pass twice), 20 with 21, so a model may wait before step 20 as it does between any two frames: once a frame has its
 // objects, the other models at step 20 stay there until the next one. A model whose object is going away never waits
 // (the game then cleans the cut up), and a long queue gets more objects a frame, so none waits more than ~6 frames.
@@ -46,9 +53,9 @@ REXCVAR_DEFINE_INT32(mgr_cut_spread, 4, "MGR",
     .range(0, 64)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REX_EXTERN(__imp__sub_828FBF68);
-REX_EXTERN(__imp__sub_828FAC50);
-REX_EXTERN(__imp__sub_82BF26B8);
+REX_EXTERN(__imp__sub_8291B8C0);
+REX_EXTERN(__imp__sub_8291A5A8);
+REX_EXTERN(__imp__sub_82C25B98);
 
 namespace {
 
@@ -59,6 +66,8 @@ double Ms(uint64_t ticks) { static const double f = 1000.0 / double(armGetSystem
 uint64_t Now() { return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()); }
 double Ms(uint64_t ticks) { return double(ticks) / 1e6; }
 #endif
+
+#include "mgr_bt.inc"
 
 bool On() {
   static const bool on = REXCVAR_GET(mgr_cut_steps);
@@ -77,12 +86,20 @@ std::atomic<uint32_t> g_held{0};     // models held, for the log
 // Whether the model at step 20 waits for the next frame.
 bool Wait(uint8_t *base, uint32_t object, uint32_t cut) {
   const uint32_t owner = REX_LOAD_U32(object + 1248);
-  if (REX_LOAD_U32(0x836D0000u + 10324) != 0xFFFFFFFFu || !owner || (REX_LOAD_U32(owner + 40) & 3))
-    return false;  // sub_82BF26B8's own test: the cut is to be cleaned up
+  if (REX_LOAD_U32(0x83A6FF68u) != 0xFFFFFFFFu || !owner || (REX_LOAD_U32(owner + 40) & 3))
+    return false;  // sub_82C25B98's own test: the cut is to be cleaned up
   const int pieces = int(REX_LOAD_U32(cut + 180));
   const int objects = pieces > 0 ? 2 * pieces : 1;
-  const int limit = std::max(Spread(), g_waited_last.load(std::memory_order_relaxed) / 6);
+  const int pending = g_waited_last.load(std::memory_order_relaxed);
+  const int limit = mgr_bt::Limit(Spread(), pending, bt::current && bt::trial.load(std::memory_order_relaxed));
   const int made = g_made.load(std::memory_order_relaxed);
+  if (auto* a = bt::current) {
+    if (!made || made + objects <= limit) ++a->accepted;
+    else ++a->held;
+    if (!made && objects > limit) ++a->oversized;
+    if (made && made + objects > limit && made + objects <= mgr_bt::Limit(Spread(), pending, false))
+      ++a->changed;
+  }
   if (!made || made + objects <= limit) {
     g_made.store(made + objects, std::memory_order_relaxed);
     return false;
@@ -93,9 +110,9 @@ bool Wait(uint8_t *base, uint32_t object, uint32_t cut) {
 }
 
 constexpr int kSteps = 22, kFunctions = 17;
-constexpr const char *kNames[kFunctions] = {"82BF14B8", "82BF1008", "82BF0C48", "82BF0140", "82BF2100", "82BF1D90",
-                                            "82BEF938", "82BAC1B8", "82BABC98", "82C113F8", "82C10F30", "82D0E6E0",
-                                            "82D0D980", "82C0E870", "82CC14B0", "82CC7FA0", "82B98828"};
+constexpr const char *kNames[kFunctions] = {"82C24998", "82C244E8", "82C24128", "82C23620", "82C255E0", "82C25270",
+                                            "82C22E18", "82BDEA08", "82BDE4E8", "82C44BC8", "82C44700", "83077C10",
+                                            "83076EB0", "82C42080", "82D08BD0", "82D0F810", "82BC6C10"};
 
 struct Cost {
   uint32_t calls = 0;
@@ -108,7 +125,7 @@ struct Costs {
   Cost steps[kSteps + 1], functions[kFunctions];  // the last step: any other number
 };
 
-std::mutex g_mutex;  // the cutting thread's merge, once a call of sub_828FBF68, and the Swap's report
+std::mutex g_mutex;  // the cutting thread's merge, once a call of sub_8291B8C0, and the Swap's report
 Costs g_frame, g_sum, g_worst;
 uint32_t g_cut_frames = 0;
 thread_local Costs *t_costs = nullptr;  // set while this thread is in a step
@@ -139,15 +156,18 @@ std::string Text(const Costs &c) {
 }
 
 void Advance(PPCContext &ctx, uint8_t *base) {
+  mgr_bt::Stats stats;
+  auto* outer = bt::current;
+  bt::current = bt::Mode() ? &stats : nullptr;
   Costs costs;
   const uint64_t begin = Now();
   const uint32_t stack = ctx.r1.u32;
   ctx.r1.u32 = stack - 96;
   REX_STORE_U32(ctx.r1.u32, stack);
-  constexpr uint32_t kCutter = 0x839349A0;  // lis -31853, addi 18848
+  constexpr uint32_t kCutter = 0x83CCFAC0;  // lis -31853, addi 18848
   for (;;) {
     ctx.r3.u64 = kCutter + 240;
-    __imp__sub_828FAC50(ctx, base);
+    __imp__sub_8291A5A8(ctx, base);
     const uint32_t entry = ctx.r3.u32;
     if (!entry)
       break;
@@ -165,12 +185,25 @@ void Advance(PPCContext &ctx, uint8_t *base) {
     if (step == 20 && Spread() && Wait(base, object, cut))
       continue;
     const uint64_t start = Now();
+    const auto priorTicks = stats.create;
+    const auto priorCalls = stats.calls;
+    const auto outerStep = bt::step;
+    bt::step = step;
     t_costs = On() ? &costs : nullptr;
-    __imp__sub_82BF26B8(ctx, base);
+    __imp__sub_82C25B98(ctx, base);
     t_costs = nullptr;
-    costs.steps[step < kSteps ? step : kSteps].Add(Now() - start);
+    bt::step = outerStep;
+    const auto elapsed = Now() - start;
+    if (bt::current) stats.EndStep(elapsed, priorTicks, priorCalls, step);
+    costs.steps[step < kSteps ? step : kSteps].Add(elapsed);
   }
   ctx.r1.u32 = stack;
+  if (bt::current) {
+    stats.cut = Now() - begin;
+    std::lock_guard lock(bt::mutex);
+    bt::frame.Add(stats);
+  }
+  bt::current = outer;
   if (!On())
     return;
   costs.all = Now() - begin;
@@ -180,7 +213,7 @@ void Advance(PPCContext &ctx, uint8_t *base) {
   for (int i = 0; i < kFunctions; ++i) g_frame.functions[i].Add(costs.functions[i]);
 }
 
-// ---- The slow objects (sub_82BABC98) ----
+// ---- The slow objects (sub_82BDE4E8) ----
 constexpr double kSlowMs = 1.5;
 struct SlowObject {
   uint32_t type = 0, id = 0;
@@ -283,7 +316,7 @@ void Create(PPCContext &ctx, uint8_t *base, int function, void (*original)(PPCCo
 
 // The name of a type in the game's factory table (id, factory, kind, name; mgr_object_census.cpp).
 std::string TypeName(uint8_t *base, uint32_t type) {
-  for (uint32_t e = 0x835193C8u; e < 0x835193C8u + 9344u; e += 16) {
+  for (uint32_t e = 0x838ABAE0u; e < 0x838ABAE0u + 12736u; e += 16) {
     if (REX_LOAD_U32(e) != type)
       continue;
     std::string name;
@@ -325,42 +358,70 @@ void ReportSlow(uint8_t *base) {  // g_mutex held
 
 }  // namespace
 
-REX_HOOK_RAW(sub_828FBF68) {
+REX_HOOK_RAW(sub_8291B8C0) {
+  const bool timed = mgr_bs::In(mgr_bs::Cuts);
+  const uint64_t start = timed ? Now() : 0;
   if (On() || Spread())
     Advance(ctx, base);
   else
-    __imp__sub_828FBF68(ctx, base);
+    __imp__sub_8291B8C0(ctx, base);
+  if (timed) mgr_bs::cutTicks.fetch_add(Now() - start, std::memory_order_relaxed);
 }
 
 #define MGR_STEP_HOOK(fn, index)   \
   REX_EXTERN(__imp__##fn);         \
   REX_HOOK_RAW(fn) { Timed(index, [&] { __imp__##fn(ctx, base); }); }
 
-MGR_STEP_HOOK(sub_82BF14B8, 0)
-MGR_STEP_HOOK(sub_82BF1008, 1)
-MGR_STEP_HOOK(sub_82BF0C48, 2)
-MGR_STEP_HOOK(sub_82BF0140, 3)
-MGR_STEP_HOOK(sub_82BF2100, 4)
-MGR_STEP_HOOK(sub_82BF1D90, 5)
-MGR_STEP_HOOK(sub_82BEF938, 6)
-MGR_STEP_HOOK(sub_82BAC1B8, 7)
-REX_EXTERN(__imp__sub_82BABC98);
-REX_HOOK_RAW(sub_82BABC98) { Create(ctx, base, 8, __imp__sub_82BABC98); }
-MGR_STEP_HOOK(sub_82C113F8, 9)
-MGR_STEP_HOOK(sub_82C10F30, 10)
-MGR_STEP_HOOK(sub_82D0E6E0, 11)
-MGR_STEP_HOOK(sub_82D0D980, 12)
-MGR_STEP_HOOK(sub_82C0E870, 13)
-MGR_STEP_HOOK(sub_82CC14B0, 14)
-MGR_STEP_HOOK(sub_82CC7FA0, 15)
-MGR_STEP_HOOK(sub_82B98828, 16)
+MGR_STEP_HOOK(sub_82C24998, 0)
+MGR_STEP_HOOK(sub_82C244E8, 1)
+MGR_STEP_HOOK(sub_82C24128, 2)
+MGR_STEP_HOOK(sub_82C23620, 3)
+MGR_STEP_HOOK(sub_82C255E0, 4)
+MGR_STEP_HOOK(sub_82C25270, 5)
+MGR_STEP_HOOK(sub_82C22E18, 6)
+MGR_STEP_HOOK(sub_82BDEA08, 7)
+REX_EXTERN(__imp__sub_82BDE4E8);
+REX_HOOK_RAW(sub_82BDE4E8) {
+  const bool timed = mgr_bs::In(mgr_bs::Cuts);
+  const uint64_t start = timed ? Now() : 0;
+  auto* stats = bt::current;
+  const auto begin = stats ? Now() : 0;
+  if (stats) bt::current = nullptr;
+  Create(ctx, base, 8, __imp__sub_82BDE4E8);
+  if (stats) {
+    bt::current = stats;
+    stats->Created(Now() - begin, bt::step);
+  }
+  if (timed) {
+    mgr_bs::createTicks.fetch_add(Now() - start, std::memory_order_relaxed);
+    mgr_bs::creates.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+MGR_STEP_HOOK(sub_82C44BC8, 9)
+MGR_STEP_HOOK(sub_82C44700, 10)
+MGR_STEP_HOOK(sub_83077C10, 11)
+MGR_STEP_HOOK(sub_83076EB0, 12)
+MGR_STEP_HOOK(sub_82C42080, 13)
+MGR_STEP_HOOK(sub_82D08BD0, 14)
+MGR_STEP_HOOK(sub_82D0F810, 15)
+MGR_STEP_HOOK(sub_82BC6C10, 16)
 
 void MgrFilterOnceReport();  // mgr_filter_once.cpp
+void MgrHitFilterFrame();    // mgr_hit_filter.cpp
+uint64_t MgrNowNs() { return uint64_t(Ms(Now()) * 1e6); }
 
 // At each of the game's Swaps (mgr_job_report.cpp, MgrJobReportFrame).
 void MgrCutStepsFrame(double frame_ms) {
-  g_made.store(0, std::memory_order_relaxed);
-  g_waited_last.store(g_waiting.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+  const int made = g_made.exchange(0, std::memory_order_relaxed);
+  const int deferred = g_waiting.exchange(0, std::memory_order_relaxed);
+  const int pending = g_waited_last.exchange(deferred, std::memory_order_relaxed);
+  if (bt::Mode()) bt::Tick(frame_ms, made, pending, deferred);
+  MgrHitFilterFrame();
+  static uint64_t filter_reported = Now();
+  if (Ms(Now() - filter_reported) >= 10000.0) {
+    filter_reported = Now();
+    MgrFilterOnceReport();
+  }
   if (!On())
     return;
   static uint64_t reported = Now();
@@ -380,7 +441,6 @@ void MgrCutStepsFrame(double frame_ms) {
   if (Ms(Now() - reported) < 10000.0)
     return;
   reported = Now();
-  MgrFilterOnceReport();
   if (const uint32_t held = g_held.exchange(0))
     REXLOG_INFO("[cut spread] 10 s: {} waits of a model for the next frame's pass", held);
   if (g_cut_frames) {

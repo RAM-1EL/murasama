@@ -1,10 +1,10 @@
 // Metal Gear Rising: dump of every shader container the game creates, for the native renderer's shader package
 // (Stage 4, milestone 2; the SA2 port's sa2_me_hooks.cpp DumpShaderBlob with MGR's addresses).
 //
-//   D3DDevice_CreateVertexShader  sub_826ACDF8  (clears an 872-byte header: the VS object, whose +872/+896/+904 the
-//                                                draw-time shader load sub_826CB580 reads; 396 calls at boot)
-//   D3DDevice_CreatePixelShader   sub_826ACC10  (its pair: both called from the twin engine functions sub_82792170 /
-//                                                sub_827920B8; 852 calls at boot)
+//   D3DDevice_CreateVertexShader  sub_826C9C78  (clears an 872-byte header: the VS object, whose +872/+896/+904 the
+//                                                draw-time shader load sub_826E8400 reads; 396 calls at boot)
+//   D3DDevice_CreatePixelShader   sub_826C9A90  (its pair: both called from the twin engine functions sub_827AF158 /
+//                                                sub_827AF0A0; 852 calls at boot)
 // MGR-PORT-PLAN.md, "Mốc 1, phần 2". r3 is the container blob: [0] flags/magic, [1] header size (the microcode starts
 // there), [2] microcode size (the SA2 layout; checked here before trusting it). Written once each to
 // shaders/vs_<hash>.bin / ps_<hash>.bin next to the executable with --mgr_dump_shaders=true.
@@ -61,7 +61,7 @@ void Dump(const uint8_t* base, uint32_t blob, bool vertex) {
   const uint32_t header = Load32(base, blob + 4);
   const uint32_t ucode = Load32(base, blob + 8);
   // MGR's containers (XDK 21173) start with 0x102A1101 (vertex) / 0x102A1100 (pixel); both create functions branch on
-  // bit 0 (872- or 40-byte object header). Some calls carry no container in r3 (the global filter at 0x836A49F8/FC
+  // bit 0 (872- or 40-byte object header). Some calls carry no container in r3 (the global filter at 0x83A420F8/FC
   // returns before the blob is read): the first run without this check wrote ~90 garbage files.
   if ((magic & 0xFFFFFF00u) != 0x102A1100u) {
     return;
@@ -111,14 +111,14 @@ void Dump(const uint8_t* base, uint32_t blob, bool vertex) {
 
 }  // namespace
 
-REX_EXTERN(__imp__sub_826ACDF8);
-REX_HOOK_RAW(sub_826ACDF8) {  // D3DDevice_CreateVertexShader (r3 = the container blob)
+REX_EXTERN(__imp__sub_826C9C78);
+REX_HOOK_RAW(sub_826C9C78) {  // D3DDevice_CreateVertexShader (r3 = the container blob)
   Dump(base, ctx.r3.u32, true);
-  __imp__sub_826ACDF8(ctx, base);
+  __imp__sub_826C9C78(ctx, base);
 }
 
-REX_EXTERN(__imp__sub_826ACC10);
-REX_HOOK_RAW(sub_826ACC10) {  // D3DDevice_CreatePixelShader (r3 = the container blob)
+REX_EXTERN(__imp__sub_826C9A90);
+REX_HOOK_RAW(sub_826C9A90) {  // D3DDevice_CreatePixelShader (r3 = the container blob)
   Dump(base, ctx.r3.u32, false);
-  __imp__sub_826ACC10(ctx, base);
+  __imp__sub_826C9A90(ctx, base);
 }

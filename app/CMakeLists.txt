@@ -182,6 +182,7 @@ if(MGR_RENUT_RENDERER)
             mgr_src/mgr_job_report.cpp
             mgr_src/mgr_cut_steps.cpp
             mgr_src/mgr_filter_once.cpp
+            mgr_src/mgr_hit_filter.cpp
             mgr_src/mgr_sa2_stubs.cpp
             src/sa2_capture.cpp
             src/profiler/sa2_thread_cycles_pc.cpp

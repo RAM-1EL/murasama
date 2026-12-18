@@ -124,18 +124,18 @@ extern "C" void RexSwitchNoteCritSec(uint32_t cs, uint32_t owner, int32_t lock, 
   slot->cs = cs;
 }
 
-// MGR's main thread blocks in RtlEnterCriticalSection on the section whose address the game keeps at 0x83664BF0
+// MGR's main thread blocks in RtlEnterCriticalSection on the section whose address the game keeps at 0x83A022F0
 // (sub_825550A8 -> sub_82589268): its words as the guest sees them.
 extern "C" int RexSwitchCritSecDump(char* out, int size) {
   auto* memory = REX_KERNEL_MEMORY();
   if (!memory) return 0;
-  const uint32_t cs = rex::byte_swap(*memory->TranslateVirtual<const uint32_t*>(0x83664BF0u));
-  if (!cs) return std::snprintf(out, size_t(size), "critical section at [83664BF0]: null");
+  const uint32_t cs = rex::byte_swap(*memory->TranslateVirtual<const uint32_t*>(0x83A022F0u));
+  if (!cs) return std::snprintf(out, size_t(size), "critical section at [83A022F0]: null");
   const uint8_t* p = memory->TranslateVirtual<const uint8_t*>(cs);
   auto be32 = [p](int o) { return rex::byte_swap(*reinterpret_cast<const uint32_t*>(p + o)); };
   const int32_t lock_native = *reinterpret_cast<const int32_t*>(p + 0x10);
   return std::snprintf(out, size_t(size),
-                       "critical section at [83664BF0] = %08X: header %08X %08X %08X %08X, lock count %d (native), "
+                       "critical section at [83A022F0] = %08X: header %08X %08X %08X %08X, lock count %d (native), "
                        "recursion %d, owner %08X",
                        cs, be32(0), be32(4), be32(8), be32(12), lock_native, int32_t(be32(0x14)), be32(0x18));
 }
@@ -146,7 +146,7 @@ extern "C" const uint8_t* RexSwitchWatchedCs(uint32_t* guest) {
   if (!kernel) return nullptr;
   auto* memory = kernel->memory();
   if (!memory || !memory->virtual_membase()) return nullptr;
-  const uint32_t cs = rex::byte_swap(*memory->TranslateVirtual<const uint32_t*>(0x83664BF0u));
+  const uint32_t cs = rex::byte_swap(*memory->TranslateVirtual<const uint32_t*>(0x83A022F0u));
   if (!cs) return nullptr;
   *guest = cs;
   return memory->TranslateVirtual<const uint8_t*>(cs);

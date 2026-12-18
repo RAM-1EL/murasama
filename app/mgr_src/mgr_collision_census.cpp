@@ -1,9 +1,9 @@
 // Diagnostic (--mgr_collision_census=true): how much Havok collision work Blade Mode's pieces cost.
 //
 // Test O (2026-12-15) found the thread that saturates in Blade Mode in Havok's narrow phase for convex-list shapes:
-// sub_82426CC0 (timer markers "LtCvxList", "StcheckHull", "Stchildren"; reached only through Havok's agent tables,
-// r3/r4 = the two bodies, r5 = the input, r6 = the collector) tests the pair's hulls (sub_824419A0) and, when they
-// touch, each child against the other body (sub_82441E98, marker "TtGsk", 91 % of that thread's time in heavy Blade
+// sub_824444B0 (timer markers "LtCvxList", "StcheckHull", "Stchildren"; reached only through Havok's agent tables,
+// r3/r4 = the two bodies, r5 = the input, r6 = the collector) tests the pair's hulls (sub_8245F120) and, when they
+// touch, each child against the other body (sub_8245F618, marker "TtGsk", 91 % of that thread's time in heavy Blade
 // Mode). Every 10 s this logs, per frame: the pair tests, the distinct pairs, how many went down to the children, and
 // the time spent in both.
 #include <algorithm>
@@ -28,7 +28,7 @@
 REXCVAR_DEFINE_BOOL(mgr_collision_census, false, "MGR/Diagnostics",
                     "Diagnostic: every 10 s, log Havok's convex-list pair tests a frame (Blade Mode pieces)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// Test Q (2026-12-15): sub_82441E98 tests each child of a convex-list body (r3) against the other body (r4); the shape
+// Test Q (2026-12-15): sub_8245F618 tests each child of a convex-list body (r3) against the other body (r4); the shape
 // type is the byte at +8 of each body's shape (the function's own check, lbz r11,8(r31)). A pair whose two shapes have
 // the same type is taken for two Blade Mode pieces (convex lists both); the ground and the level are other types. With
 // this on, such a pair's child test is skipped: its collector stays as the caller set it (no contact), so the pieces
@@ -39,7 +39,7 @@ REXCVAR_DEFINE_BOOL(mgr_havok_skip_piece_pairs, false, "MGR",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Switch 2 (2026-12-15, before limiting the pieces): every second, how many Blade Mode pieces Havok works on (the
-// convex-list bodies sub_82441E98 tests the children of, r3: a piece touching something), how many are drawn in the
+// convex-list bodies sub_8245F618 tests the children of, r3: a piece touching something), how many are drawn in the
 // scene (draws whose index buffer is in the dynamic pool, counted by QueueDraw in backend/queued.cpp), the time Havok
 // spends in those child tests, and how long each piece stayed in Havok's work (from its first test to its last: a
 // piece missing for 1 s has gone to sleep or away). The cvar (mgr_debris_census) is defined in backend/queued.cpp.
@@ -90,16 +90,16 @@ Clock::time_point g_second_start{}, g_ten_start{};
 
 }  // namespace
 
-REX_EXTERN(__imp__sub_82426CC0);
-REX_HOOK_RAW(sub_82426CC0) {
+REX_EXTERN(__imp__sub_824444B0);
+REX_HOOK_RAW(sub_824444B0) {
   static const bool on = REXCVAR_GET(mgr_collision_census);
   if (!on) {
-    __imp__sub_82426CC0(ctx, base);
+    __imp__sub_824444B0(ctx, base);
     return;
   }
   const uint32_t a = ctx.r3.u32, b = ctx.r4.u32;
   const auto t0 = Clock::now();
-  __imp__sub_82426CC0(ctx, base);
+  __imp__sub_824444B0(ctx, base);
   const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
   const uint64_t key = a < b ? (uint64_t(a) << 32 | b) : (uint64_t(b) << 32 | a);
   std::lock_guard lock(g_mutex);
@@ -108,10 +108,10 @@ REX_HOOK_RAW(sub_82426CC0) {
   g_now.pairs.insert(key);
 }
 
-REX_EXTERN(__imp__sub_82441E98);
+REX_EXTERN(__imp__sub_8245F618);
 static void ChildTest(PPCContext& ctx, uint8_t* base);
 
-REX_HOOK_RAW(sub_82441E98) {
+REX_HOOK_RAW(sub_8245F618) {
   static const bool debris = renut::gpu::MgrDebrisCensusOn();
   if (!debris) {
     ChildTest(ctx, base);
@@ -134,7 +134,7 @@ static void ChildTest(PPCContext& ctx, uint8_t* base) {
   static const bool on = REXCVAR_GET(mgr_collision_census);
   static const bool skip = REXCVAR_GET(mgr_havok_skip_piece_pairs);
   if (!on && !skip) {
-    __imp__sub_82441E98(ctx, base);
+    __imp__sub_8245F618(ctx, base);
     return;
   }
   const uint32_t body_a = ctx.r3.u32, body_b = ctx.r4.u32;
@@ -149,11 +149,11 @@ static void ChildTest(PPCContext& ctx, uint8_t* base) {
     return;
   }
   if (!on) {
-    __imp__sub_82441E98(ctx, base);
+    __imp__sub_8245F618(ctx, base);
     return;
   }
   const auto t0 = Clock::now();
-  __imp__sub_82441E98(ctx, base);
+  __imp__sub_8245F618(ctx, base);
   const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
   std::lock_guard lock(g_mutex);
   ++g_now.child_calls;

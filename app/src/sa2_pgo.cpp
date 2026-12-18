@@ -98,7 +98,7 @@ void DumpNow() {
 }
 
 void Start() {
-  const std::filesystem::path folder = rex::filesystem::GetExecutableFolder() / "pgo";
+  const std::filesystem::path folder = rex::filesystem::GetExecutableFolder() / "pgo-maj";
   std::error_code ec;
   std::filesystem::create_directories(folder, ec);
   for (int n = 1; n < 100000; ++n) {

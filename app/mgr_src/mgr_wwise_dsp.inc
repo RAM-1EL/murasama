@@ -1,4 +1,4 @@
-// Native leaf for MGR sub_825B4070 (recursive float filter). Included by mgr_me_hooks.cpp.
+// Native leaf for MGR sub_825D10A8 (recursive float filter). Included by mgr_me_hooks.cpp.
 // Arithmetic order, float rounding boundaries, four-sample load/store order and
 // final PPC register images follow sa2_recomp.231.cpp exactly. In particular,
 // fmadds remains double std::fma followed by float; replacing it by fmaf changes
@@ -111,7 +111,7 @@ inline void Filter(PPCContext& ctx, uint8_t* base) {
   f7 = double(temp.f32);
   temp.u32 = Read32(base, ctx.r4.u32 + 12);
   f9 = double(temp.f32);
-  if (!cr6.lt) goto loc_825B4198;
+  if (!cr6.lt) goto loc_825D11D0;
   r9.u64 = r10.u64 - r11.u64;
   r9.s64 = r9.s64 + 3;
   xer.ca = (r9.s32 < 0) & ((r9.u32 & 0x3) != 0);
@@ -120,9 +120,9 @@ inline void Filter(PPCContext& ctx, uint8_t* base) {
   xer.ca = temp.u32 < r8.u32;
   r7.s64 = temp.s64;
   cr6.compare<int32_t>(r7.s32, 4, xer);
-  if (cr6.lt) goto loc_825B414C;
+  if (cr6.lt) goto loc_825D1184;
   r9.s64 = r10.s64 + -12;
-loc_825B40C0:
+loc_825D10F8:
   temp.u32 = Read32(base, r11.u32 + 0);
   f6 = double(temp.f32);
   f5 = double(float(f11 * f0));
@@ -165,16 +165,16 @@ loc_825B40C0:
   Write32(base, r11.u32 + 12, temp.u32);
   r11.s64 = r11.s64 + 16;
   cr6.compare<int32_t>(r11.s32, r9.s32, xer);
-  if (cr6.lt) goto loc_825B40C0;
-loc_825B414C:
+  if (cr6.lt) goto loc_825D10F8;
+loc_825D1184:
   cr6.compare<uint32_t>(r11.u32, r10.u32, xer);
-  if (!cr6.lt) goto loc_825B4198;
+  if (!cr6.lt) goto loc_825D11D0;
   r10.u64 = r10.u64 - r11.u64;
   r10.s64 = r10.s64 + -1;
   r10.u64 = __builtin_rotateleft64(r10.u32 | (r10.u64 << 32), 30) & 0x3FFFFFFF;
   r10.s64 = r10.s64 + 1;
   ctr.u64 = r10.u64;
-loc_825B4168:
+loc_825D11A0:
   temp.u32 = Read32(base, r11.u32 + 0);
   f6 = double(temp.f32);
   f5 = double(float(f11 * f0));
@@ -189,8 +189,8 @@ loc_825B4168:
   Write32(base, r11.u32 + 0, temp.u32);
   r11.s64 = r11.s64 + 4;
   --ctr.u64;
-  if (ctr.u32 != 0) goto loc_825B4168;
-loc_825B4198:
+  if (ctr.u32 != 0) goto loc_825D11A0;
+loc_825D11D0:
   temp.f32 = float(f0);
   Write32(base, ctx.r3.u32 + 0, temp.u32);
   Write32(base, ctx.r5.u32 + 0, r11.u32);
@@ -229,12 +229,12 @@ loc_825B4198:
 #ifndef MGR_WWISE_DSP_TEST
 REXCVAR_DEFINE_BOOL(mgr_wwise_native_dsp, true, "MGR",
                     "Native bounded Wwise recursive filter; unsupported inputs or false use the original guest leaf");
-REX_EXTERN(__imp__sub_825B4070);
-REX_HOOK_RAW(sub_825B4070) {
+REX_EXTERN(__imp__sub_825D10A8);
+REX_HOOK_RAW(sub_825D10A8) {
   if (REXCVAR_GET(mgr_wwise_native_dsp) && mgr::wwise::CanFilter(ctx, base)) {
     mgr::wwise::Filter(ctx, base);
     return;
   }
-  __imp__sub_825B4070(ctx, base);
+  __imp__sub_825D10A8(ctx, base);
 }
 #endif

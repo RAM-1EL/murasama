@@ -47,7 +47,7 @@ using namespace renut::gpu;
 // N&B's XMemFree (0x822399D8), its own allocator (not D3D code): for the
 // memory of resources N&B's code allocated itself. sa2-nx: SA2's XMemFree
 // (sub_82715A90, what SA2's D3DResource_Destroy calls).
-REX_IMPORT(__imp__sub_82715A90, GameXMemFree, void(u32, u32));
+REX_IMPORT(__imp__sub_82732900, GameXMemFree, void(u32, u32));
 // The kernel's physical memory, as XPhysicalAlloc / XPhysicalFree use it.
 REX_IMPORT(__imp__MmAllocatePhysicalMemoryEx, MmAllocatePhysicalMemoryEx,
            u32(u32, u32, u32, u32, u32, u32));
@@ -1693,7 +1693,7 @@ u32 AddRefResource(u32 resource) {
 // BlockOnFence: the render thread is then past it) and frees it.
 
 // void D3DResource_Destroy(D3DResource*) [sub_826AAF80; N&B 0x822084F0]
-BANJO_RENUT_HOOK_RAW(sub_826AAF80) {
+BANJO_RENUT_HOOK_RAW(sub_826C7E00) {
   const u32 resource = ctx.r3.u32;
   render_thread::Queue([resource] {
     ReleaseHostSurfaceLocked(resource);
@@ -1701,5 +1701,5 @@ BANJO_RENUT_HOOK_RAW(sub_826AAF80) {
     ReleaseGuestShaderLocked(resource);
     ReleaseGuestDeclarationLocked(resource);
   });
-  __imp__sub_826AAF80(ctx, base);
+  __imp__sub_826C7E00(ctx, base);
 }

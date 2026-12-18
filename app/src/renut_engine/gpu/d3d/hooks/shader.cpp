@@ -36,8 +36,8 @@ using namespace renut::gpu;
 
 namespace {
 
-// Where D3DDevice_CreateVertexShader / CreatePixelShader (0x8264E8B0 /
-// 0x8264E6A8) lay out a shader object: the container's virtual part copied
+// Where D3DDevice_CreateVertexShader / CreatePixelShader (0x8266B788 /
+// 0x8266B580) lay out a shader object: the container's virtual part copied
 // after the D3D header, and a pointer to its physical part (literal constants
 // and microcode). Objects in bundles have the same layout.
 constexpr u32 kVertexShaderContainer = 0x368;
@@ -325,7 +325,7 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   });
 }
 
-// void XGRegisterVertexShader(D3DVertexShader *pShader, void *pPhysicalPart) [0x8264E7B8]
+// void XGRegisterVertexShader(D3DVertexShader *pShader, void *pPhysicalPart) [0x8266B690]
 // As the original: the header (a vertex shader of one reference), and for
 // each of its bind slots (two when the container's flag 0x20 is set) the
 // vertex fetch instructions copied from the microcode into the slot.
@@ -363,7 +363,7 @@ void XGRegisterVertexShader_hook(u32 shader, u32 physical) {
   RegisterGuestShader(shader, physical, false);
 }
 
-// void XGRegisterPixelShader(D3DPixelShader *pShader, void *pPhysicalPart) [0x8264E670]
+// void XGRegisterPixelShader(D3DPixelShader *pShader, void *pPhysicalPart) [0x8266B548]
 void XGRegisterPixelShader_hook(u32 shader, u32 physical) {
   auto *bytes = GuestPtr<u8>(shader);
   if (!bytes)
@@ -377,18 +377,18 @@ void XGRegisterPixelShader_hook(u32 shader, u32 physical) {
   RegisterGuestShader(shader, physical, true);
 }
 
-// D3DVertexShader *D3DDevice_CreateVertexShader(const DWORD *pFunction) [0x8264E8B0]
+// D3DVertexShader *D3DDevice_CreateVertexShader(const DWORD *pFunction) [0x8266B788]
 u32 D3DDevice_CreateVertexShader_hook(mapped_u32 function) {
   return CreateShaderRecord(static_cast<const be_u32 *>(function), false);
 }
 
-// D3DPixelShader *D3DDevice_CreatePixelShader(const DWORD *pFunction) [0x8264E6A8]
+// D3DPixelShader *D3DDevice_CreatePixelShader(const DWORD *pFunction) [0x8266B580]
 u32 D3DDevice_CreatePixelShader_hook(mapped_u32 function) {
   return CreateShaderRecord(static_cast<const be_u32 *>(function), true);
 }
 
 // D3DVertexDeclaration *D3DDevice_CreateVertexDeclaration(
-//     const D3DVERTEXELEMENT9 *pVertexElements) [0x8264EA90]
+//     const D3DVERTEXELEMENT9 *pVertexElements) [0x8266B968]
 u32 D3DDevice_CreateVertexDeclaration_hook(rex::MappedPtr<GuestVertexElement> elements) {
   if (!elements)
     return 0;
@@ -407,7 +407,7 @@ u32 D3DDevice_CreateVertexDeclaration_hook(rex::MappedPtr<GuestVertexElement> el
 }
 
 // void D3DVertexShader_Bind(D3DVertexShader *pShader, DWORD Flags,
-//     D3DVertexDeclaration *pDecl, const DWORD *pStreamStrides, DWORD Index) [0x82657048]
+//     D3DVertexDeclaration *pDecl, const DWORD *pStreamStrides, DWORD Index) [0x82673F40]
 // Patches a CVertexShader's vertex fetches to a declaration and the strides of
 // streams 0..(highest stream in the declaration). Draws take their input layout
 // from a declaration record instead, so nothing is patched; the declaration and
@@ -447,8 +447,8 @@ void D3DVertexShader_Bind_hook(u32 shader_va, u32 /*flags*/, u32 declaration_va,
 // ---------------------------------------------------------------------------
 // sa2-nx (2026-10-20): SA2's hooks (N&B's addresses in brackets)
 // ---------------------------------------------------------------------------
-// SA2's shader objects stay the game's: its D3DDevice_CreateVertexShader / CreatePixelShader (sub_8255E750 /
-// sub_8255E568) copy the container into the object and call XGRegisterVertexShader / XGRegisterPixelShader on it
+// SA2's shader objects stay the game's: its D3DDevice_CreateVertexShader / CreatePixelShader (sub_8257B618 /
+// sub_8257B430) copy the container into the object and call XGRegisterVertexShader / XGRegisterPixelShader on it
 // (the same object layout as N&B's: the container at +0x368 / +0x28, the physical part's pointer at +0x20 / +0x18).
 // So the two XGRegister functions are the hooks: SA2's own code first, then the host side keyed by the container's
 // hash (RegisterGuestShader). The vertex declarations stay the game's too: the host side is kept per object.
@@ -472,24 +472,24 @@ void RegisterGuestDeclaration(u32 declaration_va, const GuestVertexElement *elem
 
 }  // namespace
 
-// void XGRegisterVertexShader(D3DVertexShader*, void *pPhysicalPart) [sub_826ACD00; N&B 0x8264E7B8]
-BANJO_RENUT_HOOK_RAW(sub_826ACD00) {
+// void XGRegisterVertexShader(D3DVertexShader*, void *pPhysicalPart) [sub_826C9B80; N&B 0x8266B690]
+BANJO_RENUT_HOOK_RAW(sub_826C9B80) {
   const u32 shader = ctx.r3.u32, physical = ctx.r4.u32;
-  __imp__sub_826ACD00(ctx, base);
+  __imp__sub_826C9B80(ctx, base);
   RegisterGuestShader(shader, physical, false);
 }
 
-// void XGRegisterPixelShader(D3DPixelShader*, void *pPhysicalPart) [sub_826AC3D8; N&B 0x8264E670]
-BANJO_RENUT_HOOK_RAW(sub_826AC3D8) {
+// void XGRegisterPixelShader(D3DPixelShader*, void *pPhysicalPart) [sub_826C9258; N&B 0x8266B548]
+BANJO_RENUT_HOOK_RAW(sub_826C9258) {
   const u32 shader = ctx.r3.u32, physical = ctx.r4.u32;
-  __imp__sub_826AC3D8(ctx, base);
+  __imp__sub_826C9258(ctx, base);
   RegisterGuestShader(shader, physical, true);
 }
 
-// D3DVertexDeclaration *D3DDevice_CreateVertexDeclaration(const D3DVERTEXELEMENT9*) [sub_826AC938; N&B 0x8264EA90]
-BANJO_RENUT_HOOK_RAW(sub_826AC938) {
+// D3DVertexDeclaration *D3DDevice_CreateVertexDeclaration(const D3DVERTEXELEMENT9*) [sub_826C97B8; N&B 0x8266B968]
+BANJO_RENUT_HOOK_RAW(sub_826C97B8) {
   const u32 elements_va = ctx.r3.u32;
-  __imp__sub_826AC938(ctx, base);
+  __imp__sub_826C97B8(ctx, base);
   const u32 declaration = ctx.r3.u32;
   if (const auto *elements = declaration ? GuestPtr<const GuestVertexElement>(elements_va) : nullptr)
     RegisterGuestDeclaration(declaration, elements);

@@ -32,6 +32,9 @@
 #include <rex/thread.h>
 #include <rex/sys_counters.h>
 #include <rex/thread/atomic.h>
+#if REX_PLATFORM_SWITCH2
+#include <switch/arm/counter.h>
+#endif
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -452,9 +455,12 @@ inline uint32_t CriticalSectionOwner(PPCContext& ctx, uint8_t* base) {
 // default_spin: the tries for a section initialised without a spin count (kernel_critsec_spin).
 #if REX_PLATFORM_SWITCH2
 extern "C" void RexSwitchNoteCritSec(uint32_t cs, uint32_t owner, int32_t lock, int32_t recursion, uint32_t lr);
+extern "C" void MgrWorldProbe(int phase) __attribute__((weak));
+extern "C" uint64_t MgrWorldDeadline() __attribute__((weak));
+static constexpr uint32_t kMgrWorld = 0x838C1778;
 thread_local uint32_t t_cs_guest = 0, t_cs_lr = 0;  // set by RtlEnterCriticalSection_raw
 #endif
-static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin) {
+static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin, bool world = false) {
   REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
   uint32_t spin_count = cs->header.absolute * 256;
   if (spin_count == 0) {
@@ -487,11 +493,28 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
   }
 
   if (CritSecBarging()) {
+#if REX_PLATFORM_SWITCH2
+    // BQ: only on the world lock, after the normal spin, before registering
+    // as a waiter. Same CAS and ownership protocol. No change to wakeups.
+    if (world && MgrWorldDeadline) {
+      const uint64_t deadline = MgrWorldDeadline();
+      while (deadline && armGetSystemTick() < deadline) {
+        if (__atomic_load_n(&cs->lock_count, __ATOMIC_RELAXED) == -1 &&
+            rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
+          cs->owning_thread = cur_thread;
+          cs->recursion_count = 1;
+          return;
+        }
+        asm volatile("yield" ::: "memory");
+      }
+    }
+#endif
     // Marks the section "someone may sleep" while asking for it; -1 back: it was free and is ours (still marked, so
     // its release wakes a sleeper, if any). The wake event stays set until a thread consumes it: none is lost.
     while (__atomic_exchange_n(&cs->lock_count, 1, __ATOMIC_SEQ_CST) != -1) {
       REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
 #if REX_PLATFORM_SWITCH2
+      if (world && MgrWorldProbe) MgrWorldProbe(3);
       RexSwitchNoteCritSec(t_cs_guest, uint32_t(cs->owning_thread), cs->lock_count, int32_t(cs->recursion_count),
                            t_cs_lr);  // the stall report (xobject.cpp)
 #endif
@@ -551,9 +574,17 @@ void RtlEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
 #if REX_PLATFORM_SWITCH2
   t_cs_guest = ctx.r3.u32;
   t_cs_lr = uint32_t(ctx.lr);
+  const bool probe = t_cs_guest == kMgrWorld && MgrWorldProbe;
+  if (probe) MgrWorldProbe(0);
+#else
+  constexpr bool probe = false;
 #endif
   xeEnterCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32),
-                         CriticalSectionOwner(ctx, base), GuestCriticalSection().spin);
+                         CriticalSectionOwner(ctx, base), GuestCriticalSection().spin, probe);
+#if REX_PLATFORM_SWITCH2
+  if (probe && rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, t_cs_guest)->recursion_count == 1)
+    MgrWorldProbe(1);
+#endif
 }
 
 void RtlTryEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
@@ -576,6 +607,9 @@ void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
     return;
   }
 
+#if REX_PLATFORM_SWITCH2
+  if (cs.guest_address() == kMgrWorld && MgrWorldProbe) MgrWorldProbe(2);
+#endif
   // Not owned - unlock!
   cs->owning_thread = 0;
   if (CritSecBarging()) {

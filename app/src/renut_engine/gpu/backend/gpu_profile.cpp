@@ -4,6 +4,9 @@
 #include "renut_engine/gpu/backend/gpu_profile.h"
 
 #include <algorithm>
+#if defined(__SWITCH2__)
+#include "../../../../mgr_src/mgr_bs.h"
+#endif
 #include <array>
 #include <chrono>
 #include <memory>
@@ -136,6 +139,11 @@ void BeginList(VideoState &s) {
     slot.count = 0;
     slot.list = 0;
     slot.active = REXCVAR_GET(renut_gpu_profile) > 0.0 && s.device->getCapabilities().queryPools;
+#if defined(__SWITCH2__)
+    const unsigned phase = mgr_bs::phase.load(std::memory_order_relaxed);
+    if (phase != mgr_bs::Off)
+      slot.active = phase == mgr_bs::Gpu && s.device->getCapabilities().queryPools;
+#endif
     // banjo-nx (2026-10-19, GPU): with the per-shader breakdown (a timestamp at nearly every draw), one frame in
     // kShaderSample is timed; the report's averages are over the timed frames (draws are counted in them only).
     static uint32_t frames_seen = 0;
@@ -188,6 +196,9 @@ void Collect(VideoState &s, uint32_t index) {
     g_totals[slot.labels[i]] += ns[i + 1] - ns[i];
   }
   ++g_frames;
+#if defined(__SWITCH2__)
+  if (!mgr_bs::In(mgr_bs::Off)) { Report(10.0); return; }
+#endif
   Report(REXCVAR_GET(renut_gpu_profile));
 }
 

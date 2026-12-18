@@ -3,12 +3,12 @@
 //
 // The renderer reads the game's PM4 ring by itself; these hooks only feed it what the ring cannot say:
 //
-//   - Shader objects. The draw-time shader load is sub_826CB580 (r3 = device): it reads the bound VS from device+13072
+//   - Shader objects. The draw-time shader load is sub_826E8400 (r3 = device): it reads the bound VS from device+13072
 //     and the PS from device+13068 (read in its listing: lwz r30,13072(r31) / lwz r29,13068(r31), the same offsets as
-//     SA2's sub_82556A60), so the objects are noted there, before the original patches the VS for the declaration.
+//     SA2's sub_82573840), so the objects are noted there, before the original patches the VS for the declaration.
 //   - Draw records, a hint for pairing (NoteDrawCall: primitive type, then r5..r7 as Direct3D received them):
-//       D3DDevice_DrawIndexedVertices sub_826BCD40 (writes DRAW_INDX 0xC0032201: an index buffer; 260 calls/frame)
-//       D3DDevice_DrawVertices        sub_826BC928 (writes DRAW_INDX 0xC0012201: auto index; 163 calls/frame)
+//       D3DDevice_DrawIndexedVertices sub_826D9BC0 (writes DRAW_INDX 0xC0032201: an index buffer; 260 calls/frame)
+//       D3DDevice_DrawVertices        sub_826D97A8 (writes DRAW_INDX 0xC0012201: auto index; 163 calls/frame)
 //     Argument order assumed from SA2's (dev, type, start, count) / (dev, type, base, start, count): same XDK family,
 //     not checked against MGR's callers yet. DrawVerticesUP has not been found in MGR (the title draws none).
 //
@@ -91,11 +91,11 @@ bool MgrDirectSupported(const uint8_t* base) {
   // A different XDK layout must retain the original PM4 path. Hash the complete
   // five functions once, before any native flush can write a placeholder.
   static const bool supported =
-      sa2::enh::GuestCodeMatches(base, 0x826BC928, 1048, 0xAD63BE9471EDC229ull, "MGR DrawVertices") &&
-      sa2::enh::GuestCodeMatches(base, 0x826BCD40, 1144, 0xFA3C03C4FEC99269ull, "MGR DrawIndexedVertices") &&
-      sa2::enh::GuestCodeMatches(base, 0x826CA450, 192, 0x5C8020AE02E4F592ull, "MGR register flush") &&
-      sa2::enh::GuestCodeMatches(base, 0x826CA690, 344, 0x3A5AD604999EA5A6ull, "MGR fetch flush") &&
-      sa2::enh::GuestCodeMatches(base, 0x826CA7E8, 336, 0x76573D35C23F84FEull, "MGR constant flush");
+      sa2::enh::GuestCodeMatches(base, 0x826D97A8, 1048, 0xA5A0B5F363E9DB68ull, "MGR DrawVertices") &&
+      sa2::enh::GuestCodeMatches(base, 0x826D9BC0, 1144, 0x8C18A735B03EE8CCull, "MGR DrawIndexedVertices") &&
+      sa2::enh::GuestCodeMatches(base, 0x826E72D0, 192, 0x8AC0FBC7AE64D92Bull, "MGR register flush") &&
+      sa2::enh::GuestCodeMatches(base, 0x826E7510, 344, 0xE7DA6D682C735F3Eull, "MGR fetch flush") &&
+      sa2::enh::GuestCodeMatches(base, 0x826E7668, 336, 0xE72E60825DC51988ull, "MGR constant flush");
   return supported;
 }
 
@@ -109,7 +109,7 @@ const bool g_device_layout_set = [] {
 // Shader containers rebuilt from the bound objects (--mgr_dump_shaders=true), for the shaders that never pass through
 // CreateVertexShader / CreatePixelShader: with only the Create* dumps the title screen identified 9 % of its shader
 // loads (64 % with the "missing" rebuilds), so most objects come another way (in-place objects: MGR links XGRAPHICS).
-// Object layout, read in sub_826ACD00 / sub_826AC3D8 (the Create* helpers that fill the object):
+// Object layout, read in sub_826C9B80 / sub_826C9258 (the Create* helpers that fill the object):
 //   VS: [0] type 6, [32] microcode pointer, the container's header copied at +872
 //   PS: [0] type 7, [24] microcode pointer, the container's header copied at +40
 // Header word [1] is the header size, [2] the microcode size. The container is the header followed by the microcode.
@@ -181,8 +181,8 @@ void DumpShaderObject(const uint8_t* base, uint32_t object, bool vertex) {
 }  // namespace
 
 // Draw-time shader load (FlushState's shader part, called from every Draw*).
-REX_EXTERN(__imp__sub_826CB580);
-REX_HOOK_RAW(sub_826CB580) {
+REX_EXTERN(__imp__sub_826E8400);
+REX_HOOK_RAW(sub_826E8400) {
   const uint32_t device = ctx.r3.u32;
   if (REXCVAR_GET(mgr_dump_shaders) && !(device >= 0x40000000 && device < 0x7F000000)) {
     // Diagnostic: a "device" outside the main heap (a recorded command buffer's context?) is skipped below.
@@ -203,14 +203,14 @@ REX_HOOK_RAW(sub_826CB580) {
     }
 #endif
   }
-  __imp__sub_826CB580(ctx, base);
+  __imp__sub_826E8400(ctx, base);
 }
 
 // Diagnostic (--mgr_dump_memory=true): after 1200 presented frames, write the physical pages around the unidentified
 // vertex shader loads (IM_LOAD at 098ED040 / 09946040 / 098EB040, MGR-PORT-PLAN.md) to shaders/mem_<page>.bin, to see
 // whether the 64 bytes before each load are an in-place container's header.
-REX_EXTERN(__imp__sub_826B3510);
-REX_HOOK_RAW(sub_826B3510) {  // D3DDevice_Swap
+REX_EXTERN(__imp__sub_826D0390);
+REX_HOOK_RAW(sub_826D0390) {  // D3DDevice_Swap
   // Slow presentation through backpressure while leaving the guest clock at real time.
   // A fixed-step game will slow down here; a delta-time game should preserve its speed.
   const int limit = REXCVAR_GET(mgr_fps_limit);
@@ -262,91 +262,91 @@ REX_HOOK_RAW(sub_826B3510) {  // D3DDevice_Swap
   MgrShadowCensusTick();
   MgrNativeUtilsTick();
   MgrSkeletonCensusTick();
-  SA2_RENUT_YIELD_SHARED(sub_826B3510);
-  __imp__sub_826B3510(ctx, base);
+  SA2_RENUT_YIELD_SHARED(sub_826D0390);
+  __imp__sub_826D0390(ctx, base);
   g_sa2_game_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
-REX_EXTERN(__imp__sub_826BCD40);
-REX_HOOK_RAW(sub_826BCD40) {  // D3DDevice_DrawIndexedVertices
+REX_EXTERN(__imp__sub_826D9BC0);
+REX_HOOK_RAW(sub_826D9BC0) {  // D3DDevice_DrawIndexedVertices
 #if SA2_RENUT_RENDERER
   if (banjo::renut_gpu::Active() && REXCVAR_GET(mgr_renut_diag_original_draw)) {
     const PPCContext arguments = ctx;
-    __imp__sub_826BCD40(ctx, base);
+    __imp__sub_826D9BC0(ctx, base);
     ctx = arguments;
   }
 #endif
-  SA2_RENUT_YIELD_SHARED(sub_826BCD40);
+  SA2_RENUT_YIELD_SHARED(sub_826D9BC0);
 #if MGR_NATIVE_RENDERER
   auto direct = MgrDirectSupported(base) ? me::native::BeginDrawDirect(base, ctx.r3.u32) : me::native::DrawDirect{};
   me::native::NoteDrawCall(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, &direct);
-  __imp__sub_826BCD40(ctx, base);
+  __imp__sub_826D9BC0(ctx, base);
   me::native::EndDrawDirect(base, direct);
 #else
-  __imp__sub_826BCD40(ctx, base);
+  __imp__sub_826D9BC0(ctx, base);
 #endif
 }
 
-REX_EXTERN(__imp__sub_826BC928);
-REX_HOOK_RAW(sub_826BC928) {  // D3DDevice_DrawVertices
+REX_EXTERN(__imp__sub_826D97A8);
+REX_HOOK_RAW(sub_826D97A8) {  // D3DDevice_DrawVertices
 #if SA2_RENUT_RENDERER
   if (banjo::renut_gpu::Active() && REXCVAR_GET(mgr_renut_diag_original_draw)) {
     const PPCContext arguments = ctx;
-    __imp__sub_826BC928(ctx, base);
+    __imp__sub_826D97A8(ctx, base);
     ctx = arguments;
   }
 #endif
-  SA2_RENUT_YIELD_SHARED(sub_826BC928);
+  SA2_RENUT_YIELD_SHARED(sub_826D97A8);
 #if MGR_NATIVE_RENDERER
   auto direct = MgrDirectSupported(base) ? me::native::BeginDrawDirect(base, ctx.r3.u32) : me::native::DrawDirect{};
   me::native::NoteDrawCall(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, &direct);
-  __imp__sub_826BC928(ctx, base);
+  __imp__sub_826D97A8(ctx, base);
   me::native::EndDrawDirect(base, direct);
 #else
-  __imp__sub_826BC928(ctx, base);
+  __imp__sub_826D97A8(ctx, base);
 #endif
 }
 
 #if MGR_NATIVE_RENDERER
 // MGR XDK 21173: shader constants, 16 words per dirty bit, with 16-byte-aligned payloads.
-REX_EXTERN(__imp__sub_826CA7E8);
-REX_HOOK_RAW(sub_826CA7E8) {
+REX_EXTERN(__imp__sub_826E7668);
+REX_HOOK_RAW(sub_826E7668) {
   if (me::native::FlushRunsDirect(ctx, base, ctx.r3.u32, ctx.r4.u64, ctx.r5.u32, ctx.r6.u32,
-                                me::native::FlushKind::kConstants, &__imp__sub_826CA7E8)) return;
-  __imp__sub_826CA7E8(ctx, base);
+                                me::native::FlushKind::kConstants, &__imp__sub_826E7668)) return;
+  __imp__sub_826E7668(ctx, base);
 }
 
 // Register groups, one word per dirty bit. Non-draw callers retain the original implementation.
-REX_EXTERN(__imp__sub_826CA450);
-REX_HOOK_RAW(sub_826CA450) {
+REX_EXTERN(__imp__sub_826E72D0);
+REX_HOOK_RAW(sub_826E72D0) {
   if (me::native::FlushRunsDirect(ctx, base, ctx.r3.u32, ctx.r4.u64, ctx.r5.u32, ctx.r6.u32,
-                                me::native::FlushKind::kGroups, &__imp__sub_826CA450)) return;
-  __imp__sub_826CA450(ctx, base);
+                                me::native::FlushKind::kGroups, &__imp__sub_826E72D0)) return;
+  __imp__sub_826E72D0(ctx, base);
 }
 
 // Fetch constants at device+1152: six words per dirty bit; the original's fast tail writes two 64-bit
 // 0x0002500000000000 values, canonically a three-register run with values {0, 0x25000, 0}.
-REX_EXTERN(__imp__sub_826CA690);
-REX_HOOK_RAW(sub_826CA690) {
+REX_EXTERN(__imp__sub_826E7510);
+REX_HOOK_RAW(sub_826E7510) {
   if (me::native::FlushRunsDirect(ctx, base, ctx.r3.u32, ctx.r4.u64, 0x4800, ctx.r3.u32 + 1152,
-                                me::native::FlushKind::kFetch, &__imp__sub_826CA690)) return;
-  __imp__sub_826CA690(ctx, base);
+                                me::native::FlushKind::kFetch, &__imp__sub_826E7510)) return;
+  __imp__sub_826E7510(ctx, base);
 }
 
 #endif
 
-// GPU wait without spinning (porting-guide.md 9.5). The engine's sub_8278E640 loops on sub_826B2FC0 (r3 = the ring
+// GPU wait without spinning (porting-guide.md 9.5). The engine's sub_827AB620 loops on sub_826CFE40 (r3 = the ring
 // state, r4 = an 12-byte out record: [8] = device+16968 - device+16976) until [8] is 0 or -1, calling it ~2.8 million
 // times a frame on the PC (the busiest thread, 91 % of a core). After the original, when the loop is going to go round
 // again, the thread sleeps briefly instead of spinning; the values the caller reads are the original's.
 REXCVAR_DEFINE_BOOL(mgr_gpu_wait_sleep, false, "MGR",
-                    "The engine's GPU wait (sub_8278E640 -> sub_826B2FC0) sleeps 50 us per round instead of spinning");
+                    "The engine's GPU wait (sub_827AB620 -> sub_826CFE40) sleeps 50 us per round instead of spinning");
 REXCVAR_DEFINE_INT32(mgr_gpu_wait_sleep_us, 50, "MGR", "Sleep per round of the engine's GPU wait, microseconds");
 
-REX_EXTERN(__imp__sub_826B2FC0);
-REX_HOOK_RAW(sub_826B2FC0) {
+REX_EXTERN(__imp__sub_826CFE40);
+REX_HOOK_RAW(sub_826CFE40) {
   const uint32_t record = ctx.r4.u32;
-  __imp__sub_826B2FC0(ctx, base);
+  __imp__sub_826CFE40(ctx, base);
   if (REXCVAR_GET(mgr_gpu_wait_sleep)) {
     const uint32_t pending = Load32(base, record + 8);
     if (pending + 1u >= 2u) {

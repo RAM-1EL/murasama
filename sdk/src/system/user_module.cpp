@@ -104,6 +104,12 @@ X_STATUS UserModule::LoadFromFile(const std::string_view path) {
 
   // Search for sibling XEX patch file
   auto patch_entry = kernel_state_->file_system()->ResolvePath(path_ + "p");
+  // Switch 2: the title update's folder holds the patch as its package does (update:\\default.xexp), so the game
+  // folder and its asset pack stay as they are.
+  // Not for the patch itself: its base name is "default" too, it would load itself again without end.
+  if (!patch_entry && !xex_module()->is_patch() && rex::string::utf8_equal_case(name_, "default")) {
+    patch_entry = kernel_state_->file_system()->ResolvePath("update:\\default.xexp");
+  }
   if (patch_entry) {
     auto patch_path = patch_entry->absolute_path();
 

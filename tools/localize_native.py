@@ -116,7 +116,7 @@ def other_hooks():
                 text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
                 text = re.sub(r'//[^\n]*', ' ', text)
                 text = re.sub(r'__imp__sub_[0-9A-Fa-f]{8}', ' ', text)
-                names.update(m.upper() for m in re.findall(r'(?<![0-9A-Fa-f])(82[0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text))
+                names.update(m.upper() for m in re.findall(r'(?<![0-9A-Fa-f])(8[23][0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text))
     return names - native_hooks()
 
 

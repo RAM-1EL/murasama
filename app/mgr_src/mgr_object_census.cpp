@@ -1,8 +1,8 @@
 // Diagnostic (--mgr_object_census=true): which game objects Blade Mode creates and how long they live.
 //
-// The game creates its objects by type id through sub_82B90028 (r4 = id): it looks the id up in the factory table
-// with sub_82B8F6D0 (16-byte entries at 0x835193C8: id, factory, kind, name), calls the factory, then initialises the
-// object (the failure path deletes it with sub_82B8F778, vtable[0] with r4 = 1, the generic delete). The hook below
+// The game creates its objects by type id through sub_82BBCF70 (r4 = id): it looks the id up in the factory table
+// with sub_82BBC128 (16-byte entries at 0x838ABAE0: id, factory, kind, name), calls the factory, then initialises the
+// object (the failure path deletes it with sub_82BBC1D0, vtable[0] with r4 = 1, the generic delete). The hook below
 // records each created object with its vtable; every 10 s the report names the types created in the interval, how
 // many of each are still alive (their first word still holds the vtable they were created with) and how long the
 // ones that went away had lived. A freed object whose memory still holds its vtable counts as alive until reused:
@@ -70,14 +70,14 @@ Clock::time_point g_last_report{};
 
 }  // namespace
 
-REX_EXTERN(__imp__sub_82B90028);
-REX_HOOK_RAW(sub_82B90028) {
+REX_EXTERN(__imp__sub_82BBCF70);
+REX_HOOK_RAW(sub_82BBCF70) {
   if (!REXCVAR_GET(mgr_object_census)) {
-    __imp__sub_82B90028(ctx, base);
+    __imp__sub_82BBCF70(ctx, base);
     return;
   }
   const uint32_t id = ctx.r4.u32;
-  __imp__sub_82B90028(ctx, base);
+  __imp__sub_82BBCF70(ctx, base);
   const uint32_t object = ctx.r3.u32;
   if (!object) return;
   const uint32_t vtable = Load32(base, object);
@@ -86,7 +86,7 @@ REX_HOOK_RAW(sub_82B90028) {
   if (t.name.empty()) {
     // The factory table entry: id, factory, kind, name.
     std::string name = "?";
-    for (uint32_t e = 0x835193C8u; e < 0x835193C8u + 9344u; e += 16)
+    for (uint32_t e = 0x838ABAE0u; e < 0x838ABAE0u + 12736u; e += 16)
       if (Load32(base, e) == id) {
         name = GuestString(base, Load32(base, e + 12));
         break;
