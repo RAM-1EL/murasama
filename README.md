@@ -132,6 +132,24 @@ data and is for your own use only. The release NROs are also built with a profil
 `switch2/pgo_merge.sh`), for a few more FPS. The DLC build (`dlc` branch) adds the title update's code generation:
 see `tu-port/`.
 
+### drako3d build (optional)
+
+`-DMGR_DRAKO3D=ON` draws through plume's deko3d back end on **drako3d** (libounce's deko3d API for the Switch 2
+GPU) instead of OunceVK. Shaders are compiled on the console by libounce's **uam2rt** (glslang to SPIR-V to DKSH),
+the host shaders on the PC by `uam2`. FSR 1 works there too, in full precision (EASU, then RCAS).
+
+```
+switch2/drako3d_shaders.sh            # after setup.sh: SPIRV-Cross, the console's glslang, the game shaders' GLSL package
+export DEVKITPRO=/opt/devkitpro REXSDK_DIR=$PWD/sdk
+cmake -S app -B out/nx2-drako3d -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR=$PWD/sdk -DREXGLUE_BUILD_HOST_TOOLS=OFF \
+      -DCMAKE_TOOLCHAIN_FILE=$PWD/switch2/cmake/switch2-devkitA64.cmake -DMGR_DRAKO3D=ON
+ninja -C out/nx2-drako3d sa2
+```
+
+It needs ounce-devkit's `libdrako3d.a`, `libuam2rt.a` and `uam2`. `MGR_SD_SHADERS` is OunceVK only for now: the
+drako3d NRO embeds the game shaders' GLSL made from your own `data000.cpk`, so it holds game data and is for your
+own use only.
+
 ## Credits
 
 - **[mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)** by tuancapoo — the Switch port Murasama is built on.
