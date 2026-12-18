@@ -1,6 +1,8 @@
 /**
  * @file    gpu/render/textures.cpp
  */
+#include "renut_engine/gpu/backend/render_thread.h"  // Switch 2: the hitch log
+#include <chrono>
 #include "renut_engine/gpu/render/textures.h"
 
 #include <algorithm>
@@ -23,6 +25,14 @@
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
 #include "renut_engine/gpu/backend/video.h"
+#include <rex/cvar.h>
+
+// Switch 2 (2026-12-15): see ReadOnlyLayoutLean.
+REXCVAR_DEFINE_BOOL(renut_vk_barrier_lean, false, "Banjo/Renut",
+                    "Vulkan: no barrier between two read-only layouts of an image (shader read, depth read, copy or "
+                    "resolve source), as banjo_deko3d_barrier_lean does on deko3d")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 
 namespace renut::gpu {
 
@@ -403,7 +413,19 @@ std::vector<PendingFill> g_pending_fills;
 
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
+bool UploadImpl(HostTexture &t, const TextureFetch &fetch, bool defer_read);
+
+// Switch 2 (2026-12-14): timed for the hitch log.
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = UploadImpl(t, fetch, defer_read);
+  render_thread::NoteHitch(render_thread::HitchEvent::TextureUpload,
+                           uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - t0).count()));
+  return ok;
+}
+
+bool UploadImpl(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   // banjo-nx (2026-10-19, render-thread proposal 1): the interval the guest bytes are read in: now, or at the next
   // kick's flush (FlushTextureFillsLocked, right after FlushVertexFillsLocked starts a new interval; a later one is
   // only more cautious).
@@ -987,8 +1009,11 @@ void AdvanceTextureFrameLocked() {
   ++g_frame;
   g_texture_frame = g_frame;
   ApplyUnlocksLocked();
-  if (g_frame % kEvictCheckFrames == 0)
+  if (g_frame % kEvictCheckFrames == 0) {
+    render_thread::StageMark("textures' unlocks");
     EvictIdleTexturesLocked();
+    render_thread::StageMark("idle textures check (120 frames)");
+  }
   // banjo-nx: banjo_renut_memory_policy.
   if (const uint64_t reserve = banjo::renut_gpu::TextureReserveBytes(); reserve && g_frame % kColdCheckFrames == 0)
     EvictColdTexturesLocked(reserve);
@@ -1043,6 +1068,14 @@ void ReleaseHostTextureLocked(u32 texture_va) {
 
 // banjo-nx (2026-10-19, banjo_deko3d_barrier_lean): a layout only read in, both sides: deko3d has no image layouts,
 // and two reads need no ordering.
+// Switch 2 (2026-12-15, renut_vk_barrier_lean): the same on Vulkan. The image keeps the layout it was last given a
+// barrier into; the driver (NVIDIA hardware, no layout-dependent compression state between two read layouts) reads it
+// the same, and two reads need no ordering. 60-86 barriers a frame in Blade Mode, each a GPU drain.
+bool ReadOnlyLayoutLean() {
+  static const bool vk = REXCVAR_GET(renut_vk_barrier_lean);
+  return IsDeko3D() ? banjo::renut_gpu::Deko3DBarrierLeanOn() : vk;
+}
+
 bool ReadOnlyLayout(plume::RenderTextureLayout layout) {
   return layout == plume::RenderTextureLayout::SHADER_READ || layout == plume::RenderTextureLayout::DEPTH_READ ||
          layout == plume::RenderTextureLayout::COPY_SOURCE || layout == plume::RenderTextureLayout::RESOLVE_SOURCE;
@@ -1051,7 +1084,7 @@ bool ReadOnlyLayout(plume::RenderTextureLayout layout) {
 void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
   if (!texture || !texture->texture || texture->layout == layout)
     return;
-  if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(texture->layout) &&
+  if (ReadOnlyLayoutLean() && ReadOnlyLayout(texture->layout) &&
       ReadOnlyLayout(layout)) {
     texture->layout = layout;
     return;

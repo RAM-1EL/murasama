@@ -43,7 +43,24 @@ endif()
 # The Switch build is a cross build on a Windows host: Renut's XenosRecomp (a host tool) cannot be built with the
 # console's compiler. Its shader cache comes from a PC build of the same tree (tools/renut_switch_shader_cache.py
 # writes a copy without the DXIL arrays, which only Windows reads).
-if(REXGLUE_PLATFORM_SWITCH)
+if(REXGLUE_PLATFORM_SWITCH2)
+    # Switch 2 port (kaiHEN): no deko3d in ounce-devkit and a newer GPU, so Renut draws through plume's Vulkan back end
+    # on OunceVK (libvulkan.a of the Switch 2 portlibs, VK_NN_vi_surface). Shaders: the SPIR-V cache only
+    # (switch2/host_shaders.sh writes app/out/renut_switch from the player's own data000.cpk); host shaders: DXC SPIR-V.
+    set(PLUME_PLATFORM_SWITCH ON CACHE BOOL "" FORCE)
+    set(PLUME_SWITCH_DEVKITPRO "${DEVKITPRO}" CACHE PATH "" FORCE)
+    set(PLUME_SWITCH_NVK_ROOT "${REXGLUE_SWITCH_NVK_SDK}" CACHE PATH "" FORCE)
+    set(PLUME_SWITCH_NVK_LIBRARY "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" CACHE FILEPATH "" FORCE)
+    set(PLUME_SWITCH_NO_NVK OFF CACHE BOOL "" FORCE)
+    set(PLUME_SWITCH_OUNCEVK ON CACHE BOOL "" FORCE)
+    set(PLUME_DEKO3D OFF CACHE BOOL "deko3d back end (Switch 1 only)" FORCE)
+    set(BANJO_RENUT_SHADER_CACHE_CPP "${CMAKE_SOURCE_DIR}/out/renut_switch/shader_cache_switch.cpp" CACHE FILEPATH
+        "Renut's SPIR-V shader cache (switch2/host_shaders.sh)" FORCE)
+    function(banjo_renut_shader_cache_override TARGET)
+        target_sources(${TARGET} PRIVATE "${BANJO_RENUT_SHADER_CACHE_CPP}")
+        set_source_files_properties("${BANJO_RENUT_SHADER_CACHE_CPP}" PROPERTIES GENERATED TRUE SKIP_PRECOMPILE_HEADERS ON)
+    endfunction()
+elseif(REXGLUE_PLATFORM_SWITCH)
     # plume's Switch backend (UnleashedRecomp-NX's patches, thirdparty/plume): VK_NN_vi_surface on libnx's window and
     # Mesa's static NVK, the same driver the SDK links (REXGLUE_SWITCH_NVK_SDK).
     set(PLUME_PLATFORM_SWITCH ON CACHE BOOL "" FORCE)
@@ -123,7 +140,7 @@ target_include_directories(mgr_renut_gpu PRIVATE
     # banjo_renut_tuning.cpp: the Switch thread helpers (threading_switch.h, through src/me/me_platform_compat.h).
     "${REXSDK_DIR}/src/core")
 target_link_libraries(mgr_renut_gpu PRIVATE rex::runtime)
-if(REXGLUE_PLATFORM_SWITCH)
+if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_PLATFORM_SWITCH2)
     # banjo-nx (2026-10-17): the deko3d back end's glue and the game shaders' GLSL package (docs/deko3d-renderer.md).
     target_sources(mgr_renut_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_deko3d.cpp")
     if(NOT MGR_RENUT_RELEASE_SHADERS OR EXISTS "${BANJO_DEKO3D_GLSL_CPP}")

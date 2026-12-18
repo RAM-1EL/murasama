@@ -2,6 +2,9 @@
 #include "renut_engine/gpu/banjo_renut_record.h"
 
 #include <atomic>
+#include <algorithm>
+#include <unordered_set>
+#include <unordered_map>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -31,11 +34,36 @@ REXCVAR_DEFINE_BOOL(banjo_renut_record_worker, true, "Banjo/Enhancements",
                     "same order, so plume's and NVK's recording work (a quarter of the render thread on the console) "
                     "leaves the render thread. The list is ended and submitted once the worker has played all of it. "
                     "Same commands, same order. CPU group; in-run A/B target 14");
-REXCVAR_DEFINE_INT32(banjo_renut_record_worker_core, 0, "Banjo",
+// Switch 2 (2026-12-14): core 5, not core 0. Core 0 is the game's main thread's, and the worker (0x2D) preempted it:
+// 1-2 ms a frame in heavy scenes, on the thread with the least margin. The Switch 1's bound (2) is lifted.
+#if defined(__SWITCH2__)
+#define BANJO_RECORD_WORKER_CORE 5
+#define BANJO_RECORD_WORKER_CORE_MAX 5
+#else
+#define BANJO_RECORD_WORKER_CORE 0
+#define BANJO_RECORD_WORKER_CORE_MAX 2
+#endif
+REXCVAR_DEFINE_INT32(banjo_renut_record_worker_core, BANJO_RECORD_WORKER_CORE, "Banjo",
                      "Renut's renderer, the Switch: the core of banjo_renut_record_worker's thread (-1: not pinned; "
                      "the render thread has banjo_ring_core, the pipeline workers banjo_background_compile_core)")
-    .range(-1, 2);
+    .range(-1, BANJO_RECORD_WORKER_CORE_MAX);
 REXCVAR_DECLARE(bool, banjo_cpu_verify);
+
+#if REX_PLATFORM_SWITCH
+extern "C" void RexSwitchPerfNameCurrentThread(const char* name);  // sdk/src/ui/switch_perf.cpp
+#endif
+
+// Switch 2 (2026-12-16): see CostProbeNext (banjo_renut_record.h).
+REXCVAR_DEFINE_INT32(renut_cost_probe, 0, "Banjo/Diagnostics",
+                     "With banjo_renut_ab_target = 20: the kind of command the A/B's off half plays twice, to measure "
+                     "what it costs NVK: 1 pipeline, 2 push constants, 3 dynamic descriptor sets, 4 vertex buffers, "
+                     "5 index buffer, 6 barriers, 7 each in turn (a kind per 10 s [renut A/B] line, [probe] names it), "
+                     "8 depth-only draws drawn twice (no colour, stencil or memexport: the same image), 9 the same but the "
+                     "second time with their first primitive only (a draw's fixed cost), 10 8 and 9 in turn, 11 8 and an empty "
+                     "scissor (vertices only) in turn, 12 under an empty scissor in turn: the draw, every index 0 "
+                     "(primitives only), each vertex once (no index buffer)")
+    .range(0, 12)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace banjo::renut_gpu::record {
 namespace {
@@ -52,7 +80,7 @@ enum Op : uint16_t {
   kSetIndexBuffer, kSetVertexBuffers, kSetViewports, kSetScissors, kSetFramebuffer, kSetDepthBias,
   kSetStencilReference, kClearColor, kClearDepthStencil, kCopyBufferRegion, kCopyTextureRegion, kCopyBuffer,
   kCopyTexture, kResolveTexture, kResolveTextureRegion, kDiscardTexture, kResetQueryPool, kWriteTimestamp,
-  kBlendConstants, kOpCount
+  kBlendConstants, kSetGraphicsSetsDynamic, kOpCount
 };
 
 struct Header {
@@ -103,6 +131,7 @@ void Worker() {
 #if REX_PLATFORM_SWITCH
   const int core = REXCVAR_GET(banjo_renut_record_worker_core);
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kWorkerPriority);
+  RexSwitchPerfNameCurrentThread("renut record");
   const bool core_ok = core < 0 || RexSwitchPinCurrentThreadToCore(core);
   REXLOG_INFO("[renut] record worker at priority 0x{:X}{}, {}", kWorkerPriority, priority_ok ? "" : " (NOT accepted)",
               core < 0 ? std::string("not pinned") : fmt::format("core {}{}", core, core_ok ? "" : " (NOT accepted)"));
@@ -173,11 +202,64 @@ struct ResolveRegionHead { const plume::RenderTexture *dst; uint32_t x, y; const
 struct QueryHead { const plume::RenderQueryPool *pool; uint32_t first, count; };
 struct Floats4 { float v[4]; };
 
+// Switch 2 (2026-12-14): the commands played, by kind, for the per-draw cost work (what a draw costs NVK).
+std::atomic<uint64_t> g_op_counts[kOpCount]{};
+
+// Switch 2 (2026-12-16): renut_cost_probe (banjo_renut_record.h). The kind now probed: 1 pipeline, 2 push constants,
+// 3 dynamic descriptor sets (one or several), 4 vertex buffers, 5 index buffer, 6 barriers (again with the same
+// textures and layouts: plume knows they are there already, so only the ordering is repeated).
+std::atomic<int> g_probe_kind{0};
+const char *ProbeName(int k) {
+  switch (k) {
+  case 1: return "pipeline";
+  case 2: return "push constants";
+  case 3: return "dynamic descriptor sets";
+  case 4: return "vertex buffers";
+  case 5: return "index buffer";
+  case 6: return "barriers";
+  case 7: return "depth-only draws";
+  case 8: return "depth-only draws, the second time their first primitive only";
+  case 9: return "depth-only draws, the second time under an empty scissor (vertices only)";
+  case 10: return "depth-only draws, the second time under an empty scissor with every index 0 (primitives only)";
+  case 11: return "depth-only draws, the second time under an empty scissor with each vertex once (no index buffer)";
+  default: return "none";
+  }
+}
+int ProbeKindOf(uint32_t op) {
+  switch (Op(op)) {
+  case kSetPipeline: return 1;
+  case kSetGraphicsPush: return 2;
+  case kSetGraphicsSetDynamic:
+  case kSetGraphicsSetsDynamic: return 3;
+  case kSetVertexBuffers: return 4;
+  case kSetIndexBuffer: return 5;
+  case kBarriers: return 6;
+  default: return 0;
+  }
+}
+
 void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
+  uint64_t counts[kOpCount] = {};
+  struct Flush {
+    uint64_t *c;
+    ~Flush() {
+      for (int i = 0; i < kOpCount; ++i)
+        if (c[i])
+          g_op_counts[i].fetch_add(c[i], std::memory_order_relaxed);
+    }
+  } flush{counts};
+  // Switch 2 (renut_cost_probe): the off half of A/B target 20 plays the probed kind twice.
+  const int probe = g_ab_off.load(std::memory_order_relaxed) == 20 ? g_probe_kind.load(std::memory_order_relaxed) : 0;
   while (p < end) {
     const Header &h = *reinterpret_cast<const Header *>(p);
     const uint8_t *next = p + h.size;
+    if (h.op < kOpCount)
+      ++counts[h.op];
     p += sizeof(Header);
+    const int plays = probe && ProbeKindOf(h.op) == probe ? 2 : 1;
+    const uint8_t *const args = p;
+    for (int play = 0; play < plays; ++play) {
+    p = args;
     switch (Op(h.op)) {
     case kBegin: cmd->begin(); break;
     case kEnd: cmd->end(); break;
@@ -232,6 +314,13 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
       const SetHead &s = At<SetHead>(p);
       const uint32_t *offsets = Array<uint32_t>(p, s.count);
       cmd->setGraphicsDescriptorSetDynamic(static_cast<plume::RenderDescriptorSet *>(s.set), s.index, offsets, s.count);
+      break;
+    }
+    case kSetGraphicsSetsDynamic: {
+      const SetHead &s = At<SetHead>(p);  // set: unused; index: the first set; count: the sets
+      const auto *sets = Array<plume::RenderDescriptorSet *>(p, s.count);
+      const uint32_t *offsets = Array<uint32_t>(p, s.count);
+      cmd->setGraphicsDescriptorSetsDynamic(sets, s.index, s.count, offsets);
       break;
     }
     case kSetRootDescriptor: { const RootHead &r = At<RootHead>(p); cmd->setGraphicsRootDescriptor(r.ref, r.index); break; }
@@ -318,6 +407,7 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
       REXLOG_ERROR("[renut] record worker: unknown command {}", h.op);
       return;
     }
+    }  // plays (renut_cost_probe)
     p = next;
   }
 }
@@ -457,6 +547,15 @@ public:
                                        uint32_t count) override {
     uint8_t *p = Emit(kSetGraphicsSetDynamic, Size<SetHead>() + Size<uint32_t>(count));
     p = Put(p, SetHead{set, index, count});
+    PutArray(p, offsets, count);
+    Done();
+  }
+  void setGraphicsDescriptorSetsDynamic(plume::RenderDescriptorSet *const *sets, uint32_t first, uint32_t count,
+                                        const uint32_t *offsets) override {
+    uint8_t *p = Emit(kSetGraphicsSetsDynamic,
+                      Size<SetHead>() + Size<plume::RenderDescriptorSet *>(count) + Size<uint32_t>(count));
+    p = Put(p, SetHead{nullptr, first, count});
+    p = PutArray(p, sets, count);
     PutArray(p, offsets, count);
     Done();
   }
@@ -648,6 +747,113 @@ void Shutdown() {
   g_done.wait(lock, [] { return g_exited; });
 }
 
+std::atomic<uint64_t> g_probe_doubled{0};
+
+int CostProbeDoubleDraws() {
+  if (g_ab_off.load(std::memory_order_relaxed) != 20)
+    return 0;
+  const int kind = g_probe_kind.load(std::memory_order_relaxed);
+  return kind >= 7 && kind <= 11 ? kind - 6 : 0;
+}
+
+std::atomic<uint64_t> g_probe_vertices{0};
+std::mutex g_probe_vs_mutex;
+std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_probe_vs;  // vertex shader -> draws, indices
+// The doubled draws' geometry: the vertices in their index ranges, the draws that are strips, those with 32-bit indices.
+std::atomic<uint64_t> g_probe_unique{0}, g_probe_strips{0}, g_probe_wide{0};
+void CostProbeNoteDoubled(uint32_t vertices, uint64_t vs_hash, uint32_t unique, bool strip, bool wide) {
+  g_probe_unique.fetch_add(unique, std::memory_order_relaxed);
+  g_probe_strips.fetch_add(strip, std::memory_order_relaxed);
+  g_probe_wide.fetch_add(wide, std::memory_order_relaxed);
+  g_probe_doubled.fetch_add(1, std::memory_order_relaxed);
+  g_probe_vertices.fetch_add(vertices, std::memory_order_relaxed);
+  std::lock_guard lock(g_probe_vs_mutex);
+  auto &e = g_probe_vs[vs_hash];
+  ++e.first;
+  e.second += vertices;
+}
+
+void LogBufferMemory(const plume::RenderBuffer *buffer, const char *name) {
+  if (!buffer || !::renut::gpu::IsVulkan())
+    return;
+  static std::mutex mutex;
+  static std::unordered_set<std::string> seen;
+  std::lock_guard lock(mutex);
+  if (!seen.insert(name).second)
+    return;
+  const auto *b = static_cast<const plume::VulkanBuffer *>(buffer);
+  if (!b->device)
+    return;
+  const VkPhysicalDeviceMemoryProperties *props = nullptr;
+  vmaGetMemoryProperties(b->device->allocator, &props);
+  if (!props)
+    return;
+  const auto flags = [](VkMemoryPropertyFlags f) {
+    std::string out;
+    if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) out += " device-local";
+    if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) out += " host-visible";
+    if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) out += " host-coherent";
+    if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) out += " host-cached";
+    if (f & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) out += " lazy";
+    return out.empty() ? std::string(" none") : out;
+  };
+  if (seen.size() == 1) {
+    for (uint32_t i = 0; i < props->memoryTypeCount; ++i)
+      REXLOG_INFO("[memory] type {}: heap {} ({} MB),{}", i, props->memoryTypes[i].heapIndex,
+                  props->memoryHeaps[props->memoryTypes[i].heapIndex].size >> 20, flags(props->memoryTypes[i].propertyFlags));
+  }
+  const uint32_t type = b->allocationInfo.memoryType;
+  REXLOG_INFO("[memory] {}: type {},{}", name, type,
+              type < props->memoryTypeCount ? flags(props->memoryTypes[type].propertyFlags) : std::string(" ?"));
+}
+
+void CostProbeNext() {
+  // The cvar: 1-6 a bind kind (ProbeName), 7 they take turns, 8 depth-only draws (kind 7 here), 9 the same with
+  // their first primitive only the second time (kind 8).
+  static const int configured = REXCVAR_GET(renut_cost_probe);
+  int kind = g_probe_kind.load(std::memory_order_relaxed);
+  if (configured >= 1 && configured <= 6)
+    kind = configured;
+  else if (configured == 7)
+    kind = kind % 6 + 1;
+  else if (configured == 8)
+    kind = 7;
+  else if (configured == 9)
+    kind = 8;
+  else if (configured == 10)
+    kind = kind == 7 ? 8 : 7;  // 8 and 9 in turn
+  else if (configured == 11)
+    kind = kind == 7 ? 9 : 7;  // whole draws and vertices only in turn
+  else if (configured == 12)
+    kind = kind >= 9 && kind < 11 ? kind + 1 : 9;  // vertices only, primitives only, each vertex once
+  else
+    kind = 0;
+  g_probe_kind.store(kind, std::memory_order_relaxed);
+  const uint64_t doubled = g_probe_doubled.exchange(0, std::memory_order_relaxed);
+  const uint64_t vertices = g_probe_vertices.exchange(0, std::memory_order_relaxed);
+  REXLOG_INFO("[probe] the next 10 s: {} played twice in the off half (draws drawn twice in the last 10 s: {}, "
+              "{:.0f} indices or vertices each)",
+              ProbeName(kind), doubled, doubled ? double(vertices) / double(doubled) : 0.0);
+  const uint64_t unique = g_probe_unique.exchange(0, std::memory_order_relaxed);
+  const uint64_t strips = g_probe_strips.exchange(0, std::memory_order_relaxed);
+  const uint64_t wide = g_probe_wide.exchange(0, std::memory_order_relaxed);
+  if (doubled)
+    REXLOG_INFO("[probe] their geometry: {} indices, {} vertices in their ranges, {} strips of {} draws, {} with 32-bit "
+                "indices", vertices, unique, strips, doubled, wide);
+  std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top;
+  {
+    std::lock_guard lock(g_probe_vs_mutex);
+    top.assign(g_probe_vs.begin(), g_probe_vs.end());
+    g_probe_vs.clear();
+  }
+  std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.second > b.second.second; });
+  std::string line;
+  for (size_t i = 0; i < top.size() && i < 8; ++i)
+    line += fmt::format(" VS {:016X} {} draws {} indices;", top[i].first, top[i].second.first, top[i].second.second);
+  if (!line.empty())
+    REXLOG_INFO("[probe] doubled by vertex shader:{}", line);
+}
+
 void Report(int seconds) {
   (void)seconds;
   const uint64_t lists = g_lists.exchange(0, std::memory_order_relaxed);
@@ -663,6 +869,26 @@ void Report(int seconds) {
   REXLOG_INFO("[renut] record worker (banjo_renut_record_worker): {} lists through it, {} direct; {} commands in {} "
               "chunks ({} wakes); worker playing {:.1f} ms; the render thread waited {:.1f} ms in {} drains",
               lists, direct, commands, chunks, wakes, double(busy_us) / 1000.0, double(wait_us) / 1000.0, drains);
+  // Switch 2 (2026-12-14): by kind, per draw.
+  {
+    static const char *const kNames[kOpCount] = {
+        "begin", "end", "barriers", "dispatch", "draw", "draw indexed", "pipeline", "compute layout", "compute push",
+        "compute set", "graphics layout", "graphics push", "graphics set", "graphics set dynamic", "root descriptor",
+        "index buffer", "vertex buffers", "viewports", "scissors", "framebuffer", "depth bias", "stencil reference",
+        "clear color", "clear depth", "copy buffer region", "copy texture region", "copy buffer", "copy texture",
+        "resolve", "resolve region", "discard", "reset queries", "timestamp", "blend constants",
+        "graphics sets dynamic (merged)"};
+    uint64_t c[kOpCount];
+    for (int i = 0; i < kOpCount; ++i)
+      c[i] = g_op_counts[i].exchange(0, std::memory_order_relaxed);
+    const double draws = double(c[kDraw] + c[kDrawIndexed]);
+    std::string line;
+    for (int i = 0; i < kOpCount; ++i)
+      if (c[i])
+        line += fmt::format("{}{} {} ({:.2f}/draw)", line.empty() ? "" : ", ", kNames[i], c[i],
+                            draws ? double(c[i]) / draws : 0.0);
+    REXLOG_INFO("[renut] commands by kind: {}", line);
+  }
 }
 
 }  // namespace banjo::renut_gpu::record

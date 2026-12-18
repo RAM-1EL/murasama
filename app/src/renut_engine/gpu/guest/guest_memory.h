@@ -46,6 +46,13 @@ inline T *GuestPtr(u32 guest_address) {
     return nullptr;
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
   return REX_KERNEL_MEMORY()->TranslateVirtual<T *>(guest_address);  // heaps with host offsets there
+#elif REX_PLATFORM_SWITCH2
+  // Switch 2 port (kaiHEN, no mirror views): physical memory sits once at +0xA0000000, and the 0xC0000000/0xE0000000
+  // views fold onto it (rex::memory::detail::PhysicalHostOffset, as Memory::TranslateVirtual and the recompiled code).
+  // Without the fold the renderer read past the arena: shader microcode came back as zeros (every game shader
+  // "not in the shader cache") and the screen stayed black after the first frame.
+  return reinterpret_cast<T *>(detail::GuestVirtualBase() + guest_address +
+                               rex::memory::detail::PhysicalHostOffset(guest_address));
 #else
   return reinterpret_cast<T *>(detail::GuestVirtualBase() + guest_address);  // TranslateVirtual's sum (no offsets)
 #endif

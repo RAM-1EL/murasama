@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/ui/switch_boot_mark.h>
+#include <cstdio>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -49,7 +51,24 @@ REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
 
+// Switch 2 (2026-12-15): see XThread::Delay. 0: a guest Sleep(1) sleeps 1 ms, as before.
+REXCVAR_DEFINE_INT32(guest_short_sleep_us, 0, "Kernel",
+                     "Switch 2: a guest 1 ms sleep (KeDelayExecutionThread) sleeps this many microseconds instead "
+                     "(0 = 1 ms, as before)")
+    .range(0, 1000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(guest_core_balance, false, "Kernel",
+                    "Switch 2: every second, give the busiest guest threads of cores 2-5 different preferred cores "
+                    "(their CPU time measured by the performance counter), so two heavy ones do not share a core")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+extern "C" void RexGuestWaitSpinThread(int on);
+extern "C" int RexGuestCoreBalanceEnabled() { return REXCVAR_GET(guest_core_balance) ? 1 : 0; }
+
 #if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH2
+extern "C" void RexSwitchNoteSleep(uint32_t ms);
+#endif
+
 namespace {
 // sa2-nx (2026-10-20, RexSetGuestThreadCoreLayout): the guest threads' cores besides the main thread's (0: the
 // process's, as before), and the preferred one among them, for the threads created from then on.
@@ -60,6 +79,9 @@ std::atomic<int32_t> g_guest_core_preferred{-1};
 // guest thread, 1 the main thread, 2 another guest thread).
 std::atomic<uint32_t> g_guest_layout_gen{0};
 std::atomic<int32_t> g_guest_main_core{0};
+// Switch 2 (2026-12-15, renut_core_layout_six): the main thread's host priority with the layout (0: unchanged). One
+// step above the other guest threads, so one that comes onto the main thread's core never holds it from it.
+std::atomic<int32_t> g_guest_main_priority{0};
 thread_local uint32_t t_layout_applied = 0;
 thread_local uint8_t t_guest_kind = 0;
 }  // namespace
@@ -69,6 +91,52 @@ namespace rex::system {
 
 // sa2-nx (2026-10-20): RexSetGuestThreadCoreLayout's layout applied by the calling thread to itself, once per layout
 // (a guest thread's own svcSetThreadCoreMask: it never waits for another thread). Called at every guest wait.
+// Switch 2 (2026-12-14): each guest thread's preferred core in turn among the layout's (cores 2-5), so they do not
+// all start on the same one; the mask still lets Horizon move them.
+int SpreadPreferredCore(uint32_t mask, int preferred) {
+#if defined(__SWITCH2__)
+  // Switch 2 (2026-12-15, renut_core_layout_six): a mask wider than cores 2-5 (the main thread's and the render
+  // thread's cores as well) still spreads the preferred cores over 2-5; Horizon moves a thread onto the others when
+  // they are free.
+  if ((mask & 0x3Cu) && (mask & ~0x3Cu))
+    mask &= 0x3Cu;
+  static std::atomic<uint32_t> next{0};
+  const int count = __builtin_popcount(mask);
+  if (count > 1) {
+    uint32_t pick = next.fetch_add(1, std::memory_order_relaxed) % uint32_t(count);
+    for (int core = 0; core < 32; ++core) {
+      if (mask & (1u << core)) {
+        if (pick == 0) return core;
+        --pick;
+      }
+    }
+  }
+#endif
+  (void)mask;
+  return preferred;
+}
+
+// Switch 2 (2026-12-14): the guest main thread's time in guest waits and sleeps, for the renderer's hitch log
+// (RexGuestMainWaitCumulative): a long game frame with no rendering work is the game itself, working or waiting.
+std::atomic<uint64_t> g_main_wait_n{0}, g_main_wait_ns{0};
+bool IsGuestMainThread() { return t_guest_kind == 1; }
+void NoteGuestMainWait(uint64_t ns) {
+  g_main_wait_n.fetch_add(1, std::memory_order_relaxed);
+  g_main_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+namespace {
+struct GuestMainWaitTimer {
+  bool on = IsGuestMainThread();
+  std::chrono::steady_clock::time_point t0 = on ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+  ~GuestMainWaitTimer() {
+    if (on)
+      NoteGuestMainWait(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - t0).count()));
+  }
+};
+}  // namespace
+
 void ApplyGuestCoreLayoutAtWait() {
 #if REX_PLATFORM_SWITCH
   const uint32_t gen = g_guest_layout_gen.load(std::memory_order_acquire);
@@ -77,9 +145,13 @@ void ApplyGuestCoreLayoutAtWait() {
   if (t_guest_kind == 1) {
     const int core = g_guest_main_core.load(std::memory_order_relaxed);
     RexSwitchSetCurrentThreadMask(core, 1ull << core);
+    if (const int priority = g_guest_main_priority.load(std::memory_order_relaxed))
+      RexSwitchSetCurrentThreadPriority(priority);
   } else if (t_guest_kind == 2) {
     const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
-    if (mask) RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
+    if (mask)
+      RexSwitchSetCurrentThreadMask(SpreadPreferredCore(mask, g_guest_core_preferred.load(std::memory_order_relaxed)),
+                                    mask);
   }
 #endif
 }
@@ -511,9 +583,13 @@ X_STATUS XThread::Create() {
       t_layout_applied = g_guest_layout_gen.load(std::memory_order_acquire);
       const uint32_t mask = g_guest_core_mask.load(std::memory_order_acquire);
       if (mask)
-        RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
+        RexSwitchSetCurrentThreadMask(
+            SpreadPreferredCore(mask, g_guest_core_preferred.load(std::memory_order_relaxed)), mask);
     }
     t_guest_kind = guest_thread_ ? (main_thread_ ? 1 : 2) : 0;  // sa2-nx: ApplyGuestCoreLayoutAtWait
+#if REX_PLATFORM_SWITCH
+    RexGuestWaitSpinThread(guest_thread_ ? 1 : 0);  // Switch 2: guest_wait_spin_us (threading_posix.cpp)
+#endif
 #endif
     runtime::ThreadState::Bind(thread_state_.get());
 
@@ -588,6 +664,15 @@ X_STATUS XThread::Exit(int exit_code) {
   // Mark as terminated before running down APCs.
   auto kthread = guest_object<X_KTHREAD>();
   kthread->terminated = 1;
+#if REX_PLATFORM_SWITCH2
+  {
+    // The stall report: a guest thread that ends while holding a critical section leaves the next taker waiting.
+    char line[128];
+    std::snprintf(line, sizeof(line), "guest thread ends: \"%s\" (id %u, kthread %08X), exit code %d",
+                  thread_name_.c_str(), thread_id_, guest_object(), exit_code);
+    RexBootMark(line);
+  }
+#endif
 
   // TODO(benvanik): dispatch events? waiters? etc?
   RundownAPCs();
@@ -1094,6 +1179,7 @@ uint32_t XThread::SelfSuspend() {
 
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t interval) {
   ApplyGuestCoreLayoutAtWait();  // sa2-nx (2026-10-20)
+  GuestMainWaitTimer main_wait_timer;  // Switch 2 (2026-12-14): the hitch log
   int64_t timeout_ticks = interval;
   uint32_t timeout_ms;
   if (timeout_ticks > 0) {
@@ -1108,6 +1194,24 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
     timeout_ms = 0;
   }
   timeout_ms = chrono::Clock::ScaleGuestDurationMillis(timeout_ms);
+#if REX_PLATFORM_SWITCH2
+  RexSwitchNoteSleep(timeout_ms);  // the stall report (xobject.cpp)
+  // Switch 2 (2026-12-15, guest_short_sleep_us): a guest Sleep(1) (polling for another thread's work) sleeps this many
+  // microseconds instead of a whole millisecond. In Blade Mode's heaviest scenes ~340 such sleeps a second appeared
+  // while the main thread waited ~50 ms a frame on the worker threads.
+  static const int32_t short_sleep_us = REXCVAR_GET(guest_short_sleep_us);
+  if (timeout_ms == 1 && short_sleep_us > 0) {
+    CheckTitleTermination();
+    if (alertable) {
+      const auto result = rex::thread::AlertableSleep(std::chrono::microseconds(short_sleep_us));
+      CheckTitleTermination();
+      return result == rex::thread::SleepResult::kAlerted ? X_STATUS_USER_APC : X_STATUS_SUCCESS;
+    }
+    rex::thread::Sleep(std::chrono::microseconds(short_sleep_us));
+    CheckTitleTermination();
+    return X_STATUS_SUCCESS;
+  }
+#endif
   CheckTitleTermination();
   if (alertable) {
     auto result = rex::thread::AlertableSleep(std::chrono::milliseconds(timeout_ms));
@@ -1565,6 +1669,15 @@ void XHostThread::Execute() {
 // the calling thread (the main thread, at its Swap) applies its own at once, every other guest thread its own at its
 // next wait (ApplyGuestCoreLayoutAtWait, from XObject::Wait / SignalAndWait / WaitMultiple and XThread::Delay), and
 // threads made later at their start. Returns the guest threads that will move.
+// Switch 2 (2026-12-15, renut_core_layout_six): the main thread's host priority for the next layout (0: unchanged).
+extern "C" void RexSetGuestMainThreadPriority(int priority) {
+#if REX_PLATFORM_SWITCH
+  g_guest_main_priority.store(priority, std::memory_order_relaxed);
+#else
+  (void)priority;
+#endif
+}
+
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred) {
 #if REX_PLATFORM_SWITCH
   using rex::system::XThread;
@@ -1585,4 +1698,9 @@ extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_m
   (void)others_preferred;
   return 0;
 #endif
+}
+
+extern "C" void RexGuestMainWaitCumulative(uint64_t *waits, uint64_t *ns) {
+  *waits = rex::system::g_main_wait_n.load(std::memory_order_relaxed);
+  *ns = rex::system::g_main_wait_ns.load(std::memory_order_relaxed);
 }

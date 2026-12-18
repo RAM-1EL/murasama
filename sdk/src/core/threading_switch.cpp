@@ -116,7 +116,12 @@ int pthread_setaffinity_np(pthread_t thread, size_t size, const cpu_set_t* set) 
    * POSIX API being imitated asks for.
    */
   s32 preferred = -1;
-  for (int i = 0; i < 4; i++) {
+#if defined(__SWITCH2__)
+  constexpr int kCores = 6;  // Switch 2 under kaiHEN: the homebrew gets cores 0-5 (Trishula runs on all six)
+#else
+  constexpr int kCores = 4;
+#endif
+  for (int i = 0; i < kCores; i++) {
     if (set->bits & (1ull << i)) { preferred = i; break; }
   }
   if (preferred < 0)
@@ -126,7 +131,7 @@ int pthread_setaffinity_np(pthread_t thread, size_t size, const cpu_set_t* set) 
    * Only 4 cores exist. Asking for more is not a caller error (the SDK
    * passes 64-bit masks), so it is trimmed silently.
    */
-  const u32 mask = static_cast<u32>(set->bits & 0xF);
+  const u32 mask = static_cast<u32>(set->bits & ((1u << kCores) - 1));
 
   if (R_FAILED(svcSetThreadCoreMask(h, preferred, mask)))
     return EPERM;
@@ -283,6 +288,26 @@ void RexSwitchSetCurrentThreadPriority(int priority) {
  * Returns false if the kernel does not accept it (for example if the core is not in the process
  * mask: that is the "Too few processor cores" error seen when trying to use the fourth core).
  */
+/*
+ * The cores this process may use (svcGetInfo CoreMask), read once. Switch 2 (2026-12-14): masks were cut to 0x7, the
+ * Switch 1's three cores, so the guest layout's cores 2-5 (0x3C) became core 2 alone, and every guest thread but the
+ * main one shared it while cores 3-5 idled.
+ */
+static u64 ProcessCoreMask() {
+  static const u64 mask = [] {
+    u64 m = 0;
+    if (R_FAILED(svcGetInfo(&m, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || m == 0) {
+#if defined(__SWITCH2__)
+      m = 0x3F;
+#else
+      m = 0x7;
+#endif
+    }
+    return m;
+  }();
+  return mask;
+}
+
 bool RexSwitchSetCurrentThreadCore(int core) {
   Thread* yo = threadGetSelf();
   Handle h = (yo != nullptr) ? yo->handle : CUR_THREAD_HANDLE;
@@ -306,7 +331,7 @@ bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long 
   static_assert(sizeof(thread) == sizeof(native_handle));
   std::memcpy(&thread, &native_handle, sizeof(thread));
   const RexSwitchHandle h = RexSwitchHandleFor(thread);
-  const u64 m = u64(mask) & 0x7;
+  const u64 m = u64(mask) & ProcessCoreMask();
   if (h == REX_SWITCH_INVALID_HANDLE || m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) return false;
   return R_SUCCEEDED(svcSetThreadCoreMask(h, preferred, m));
 }
@@ -323,7 +348,7 @@ bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
     }
     h = CUR_THREAD_HANDLE;
   }
-  const u64 m = u64(mask) & 0x7;  // the process's three cores
+  const u64 m = u64(mask) & ProcessCoreMask();  // the process's cores (Switch 1: three; Switch 2: six)
   if (m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) {
     return false;
   }
@@ -356,7 +381,9 @@ bool RexSwitchPinCurrentThreadToCore(int core) {
     h = CUR_THREAD_HANDLE;
   }
   const u64 that_only = u64(1) << core;
-  if ((mask & that_only) == 0) {
+  // Switch 2 (2026-12-14): the process's cores, not the thread's current mask (a thread made by a pinned one may
+  // start with a narrower mask than the process's).
+  if (((mask | ProcessCoreMask()) & that_only) == 0) {
     return false;  // that core is not this process's
   }
   return R_SUCCEEDED(svcSetThreadCoreMask(h, core, that_only));

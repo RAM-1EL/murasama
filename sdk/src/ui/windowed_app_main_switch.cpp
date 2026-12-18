@@ -6,6 +6,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <rex/ui/switch_boot_mark.h>
 #include <algorithm>
 #include <cstdlib>
 #include <map>
@@ -15,6 +16,7 @@
 #include <cstdio>
 
 #include <rex/cvar.h>
+#include <rex/platform.h>
 #include <rex/logging.h>
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context_switch.h>
@@ -51,16 +53,52 @@ namespace {
   REXLOG_INFO("Switch: exiting process ({})", result);
   rex::FlushLogging();
   std::fflush(nullptr);
+  // Switch 2 too: the homebrew runs inside the game process kaiHEN lends it, and hbloader would load the menu, and
+  // the next launch, into that same process. The GPU session (OunceVK's nvservices, delegated once by the VI2
+  // layer's root) then survives the program: on the console, every launch that followed a launch which had left
+  // with Vulkan up died while starting the renderer, and every launch that followed a crash (a new process) worked.
+  // Ending the process gives the next launch a clean one; the console returns to the HOME Menu.
+  REX_BOOT_MARK("exit (the application closes: back to the HOME Menu)");
   __nx_applet_exit_mode = 1;
   __libnx_exit(result);
 }
 
 }  // namespace
 
+#if REX_PLATFORM_SWITCH2
+#include <sys/stat.h>
+// OunceVK (Mesa) keeps compiled shaders in /config/ouncevk/shader-cache, one 256 MB file shared by every homebrew
+// built on the same OunceVK: MGR's shaders and Trishula's evicted each other, so shaders were compiled again while
+// playing (the hitches). MGR's own cache instead, next to the NRO (cache/ouncevk/), up to 1 GB. On the SD card only.
+static void UseOwnShaderCache(const char* argv0) {
+  if (!argv0 || std::getenv("MESA_SHADER_CACHE_DIR")) return;
+  std::string dir(argv0);
+  if (dir.rfind("sdmc:", 0) == 0) dir.erase(0, 5);
+  const size_t slash = dir.find_last_of('/');
+  if (slash == std::string::npos || dir.rfind("/switch/", 0) != 0) return;
+  dir.resize(slash);
+  mkdir((dir + "/cache").c_str(), 0777);
+  dir += "/cache/ouncevk";
+  mkdir(dir.c_str(), 0777);
+  setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 1);
+  setenv("MESA_SHADER_CACHE_MAX_SIZE", "1G", 0);
+}
+#endif
+
 int main(int argc, char* argv[]) {
+  REX_BOOT_MARK("main");
+#if REX_PLATFORM_SWITCH2
+  UseOwnShaderCache(argc > 0 ? argv[0] : nullptr);
+  if (const char* dir = std::getenv("MESA_SHADER_CACHE_DIR")) {
+    std::string mark = std::string("shader cache: ") + dir;
+    REX_BOOT_MARK(mark.c_str());
+  }
+#endif
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
+  REX_BOOT_MARK("cvars read");
   rex::InitLoggingEarly();
+  REX_BOOT_MARK("early logging");
 
   int result;
   {
@@ -68,6 +106,7 @@ int main(int argc, char* argv[]) {
     if (!app_context.Initialize()) {
       ExitProcess(EXIT_FAILURE);
     }
+    REX_BOOT_MARK("app context (applet) ready");
 
     std::unique_ptr<rex::ui::WindowedApp> app = rex::ui::GetWindowedAppCreator()(app_context);
 
@@ -80,7 +119,9 @@ int main(int argc, char* argv[]) {
     }
     app->SetParsedArguments(std::move(parsed));
 
+    REX_BOOT_MARK("app created; OnInitialize");
     const bool initialized = app->OnInitialize();
+    REX_BOOT_MARK(initialized ? "OnInitialize done; main loop" : "OnInitialize FAILED");
     if (!initialized) {
       REXLOG_ERROR("Switch: app initialization failed");
     }

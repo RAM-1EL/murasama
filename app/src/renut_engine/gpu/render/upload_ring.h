@@ -73,6 +73,9 @@ public:
   }
   UploadAllocation Upload(const void *data, uint64_t size, uint64_t alignment = 256);
   uint64_t Bytes() const;
+  // Switch 2 (2026-12-15, renut_float_dedupe): changes at every Reset(): an allocation made under another generation
+  // (or of another ring) may be reused memory.
+  uint64_t Generation() const { return generation_; }
 
 private:
   struct Chunk {
@@ -93,6 +96,7 @@ private:
   std::vector<Chunk> chunks_;
   size_t current_ = 0;
   uint64_t offset_ = 0;
+  uint64_t generation_ = 0;
   // The most chunks a frame used since the last trim, and the resets since.
   size_t window_chunks_ = 1;
   uint32_t window_resets_ = 0;

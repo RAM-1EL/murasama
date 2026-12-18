@@ -43,7 +43,7 @@
 
 #include "rex/ui/switch_sysclk.h"
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2  // Switch 2: the header's no-op versions
 
 #include <switch.h>
 

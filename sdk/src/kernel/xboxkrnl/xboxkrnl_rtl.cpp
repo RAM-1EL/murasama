@@ -345,6 +345,24 @@ REXCVAR_DEFINE_INT32(kernel_critsec_spin, 0, "Kernel",
                      "the lock this many times (with a CPU yield between tries, ~1-2 us for 64) before falling back to "
                      "the full host waiter. 0 = the original behaviour (no spin)");
 
+// Switch 2 (2026-12-16). The original protocol counts the waiters in lock_count, so once one thread sleeps the section
+// never reads free (-1) until every waiter had its turn: each newcomer sleeps too, and each hand-over costs a kernel
+// wake-up, however short the section is held (a lock convoy; spinning does not help, it waits for -1). Here:
+// lock_count is -1 free, 0 locked, 1 locked and someone may sleep. A release frees the section, then wakes one sleeper,
+// and whoever comes first takes it. Recursion is in recursion_count only. Every access is in this file.
+REXCVAR_DEFINE_BOOL(kernel_critsec_barging, false, "Kernel",
+                    "A critical section just released can be taken at once by a running thread, not only by the one "
+                    "being woken (no lock convoy); with kernel_critsec_spin, tried that many times before sleeping")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+static bool CritSecBarging() {
+  static const bool on = REXCVAR_GET(kernel_critsec_barging);
+  return on;
+}
+
+#if REX_PLATFORM_SWITCH2
+extern "C" void RexSwitchNoteCsInit(void* host, uint32_t guest);
+#endif
 void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_ptr) {
   cs->header.type = 1;      // EventSynchronizationObject (auto reset)
   cs->header.absolute = 0;  // spin count div 256
@@ -352,6 +370,9 @@ void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_ptr)
   cs->lock_count = -1;
   cs->recursion_count = 0;
   cs->owning_thread = 0;
+#if REX_PLATFORM_SWITCH2
+  RexSwitchNoteCsInit(cs, cs_ptr);  // the stall watch (switch_perf.cpp)
+#endif
 }
 
 void RtlInitializeCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
@@ -374,6 +395,9 @@ X_STATUS xeRtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, 
   cs->lock_count = -1;
   cs->recursion_count = 0;
   cs->owning_thread = 0;
+#if REX_PLATFORM_SWITCH2
+  RexSwitchNoteCsInit(cs, cs_ptr);
+#endif
 
   return X_STATUS_SUCCESS;
 }
@@ -426,6 +450,10 @@ inline uint32_t CriticalSectionOwner(PPCContext& ctx, uint8_t* base) {
 }  // namespace
 
 // default_spin: the tries for a section initialised without a spin count (kernel_critsec_spin).
+#if REX_PLATFORM_SWITCH2
+extern "C" void RexSwitchNoteCritSec(uint32_t cs, uint32_t owner, int32_t lock, int32_t recursion, uint32_t lr);
+thread_local uint32_t t_cs_guest = 0, t_cs_lr = 0;  // set by RtlEnterCriticalSection_raw
+#endif
 static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin) {
   REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
   uint32_t spin_count = cs->header.absolute * 256;
@@ -438,7 +466,8 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
   if (cs->owning_thread == cur_thread) {
     // We already own the lock.
     REX_SYS_CENSUS(rex::syscount::kCensusCritSecRecursive, 1);
-    rex::thread::atomic_inc(&cs->lock_count);
+    if (!CritSecBarging())
+      rex::thread::atomic_inc(&cs->lock_count);
     cs->recursion_count++;
     return;
   }
@@ -457,9 +486,29 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
 #endif
   }
 
+  if (CritSecBarging()) {
+    // Marks the section "someone may sleep" while asking for it; -1 back: it was free and is ours (still marked, so
+    // its release wakes a sleeper, if any). The wake event stays set until a thread consumes it: none is lost.
+    while (__atomic_exchange_n(&cs->lock_count, 1, __ATOMIC_SEQ_CST) != -1) {
+      REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
+#if REX_PLATFORM_SWITCH2
+      RexSwitchNoteCritSec(t_cs_guest, uint32_t(cs->owning_thread), cs->lock_count, int32_t(cs->recursion_count),
+                           t_cs_lr);  // the stall report (xobject.cpp)
+#endif
+      xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
+    }
+    cs->owning_thread = cur_thread;
+    cs->recursion_count = 1;
+    return;
+  }
+
   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
     // Create a full waiter.
     REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
+#if REX_PLATFORM_SWITCH2
+    RexSwitchNoteCritSec(t_cs_guest, uint32_t(cs->owning_thread), cs->lock_count, int32_t(cs->recursion_count),
+                         t_cs_lr);  // the stall report (xobject.cpp)
+#endif
     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
   }
 
@@ -483,7 +532,8 @@ static uint32_t xeTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t t
     return 1;
   } else if (cs->owning_thread == thread) {
     // Already own the lock.
-    rex::thread::atomic_inc(&cs->lock_count);
+    if (!CritSecBarging())
+      rex::thread::atomic_inc(&cs->lock_count);
     ++cs->recursion_count;
     return 1;
   }
@@ -498,6 +548,10 @@ u32 RtlTryEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
 
 // The raw exports' bodies: the argument as HostToGuestFunction would translate it, the owner from the context.
 void RtlEnterCriticalSection_raw(PPCContext& ctx, uint8_t* base) {
+#if REX_PLATFORM_SWITCH2
+  t_cs_guest = ctx.r3.u32;
+  t_cs_lr = uint32_t(ctx.lr);
+#endif
   xeEnterCriticalSection(rex::memory::GuestPtr<X_RTL_CRITICAL_SECTION*>(base, ctx.r3.u32),
                          CriticalSectionOwner(ctx, base), GuestCriticalSection().spin);
 }
@@ -517,12 +571,18 @@ void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
   if (--cs->recursion_count != 0) {
     assert_true(cs->recursion_count >= 0);
 
-    rex::thread::atomic_dec(&cs->lock_count);
+    if (!CritSecBarging())
+      rex::thread::atomic_dec(&cs->lock_count);
     return;
   }
 
   // Not owned - unlock!
   cs->owning_thread = 0;
+  if (CritSecBarging()) {
+    if (__atomic_exchange_n(&cs->lock_count, -1, __ATOMIC_SEQ_CST) == 1)
+      xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs.host_address()), 1, 0);
+    return;
+  }
   if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
     // There were waiters - wake one of them.
     xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs.host_address()), 1, 0);

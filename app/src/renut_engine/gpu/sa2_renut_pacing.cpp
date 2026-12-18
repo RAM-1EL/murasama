@@ -34,6 +34,7 @@
 #include <rex/logging.h>
 
 #include "renut_engine/gpu/backend/queued.h"
+#include "renut_engine/gpu/backend/render_thread.h"  // Switch 2: SyncReport
 #include "renut_engine/display_sync.h"  // sa2-nx (2026-10-20): banjo_display_sync
 #include "renut_engine/gpu/guest/guest_memory.h"
 
@@ -92,6 +93,7 @@ void NoteRelease(Clock::time_point arrived, Clock::time_point released, bool lat
   Stats &s = g_stats;
   if (s.released != Clock::time_point{}) {
     const double work = Ms(arrived - s.released);
+    ::renut::gpu::render_thread::OnGameSwapForHitches(work);  // Switch 2 (2026-12-14): the hitch log
     s.work_ms += work;
     s.work_max_ms = std::max(s.work_max_ms, work);
     s.sleep_ms += Ms(released - arrived);
@@ -106,6 +108,8 @@ void NoteRelease(Clock::time_point arrived, Clock::time_point released, bool lat
                 "{:.2f} ms a frame paced; {} frames late (sa2_renut_vblank_pacing)",
                 Ms(released - s.since) / 1000.0, s.frames, s.work_ms / double(s.frames), s.work_max_ms,
                 s.sleep_ms / double(s.frames), s.late);
+  // Switch 2 (2026-12-14): where the threads waited.
+  REXLOG_INFO("[renut] sync, 10 s: {}", ::renut::gpu::render_thread::SyncReport());
   // The game thread's other measure: what its draws keep of the device (backend/queued.cpp).
   if (const std::string deltas = ::renut::gpu::SnapshotDeltaReport(); !deltas.empty())
     REXLOG_INFO("[renut] {}", deltas);

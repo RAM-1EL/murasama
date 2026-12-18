@@ -30,6 +30,10 @@
 // the render resolution follows the console's mode (sa2::render::Docked: libnx's operation mode, Reverse-NX obeyed; the
 // PC's simulated one, F9) at the next frame, at the heights the native renderer's keys set. On deko3d the swapchain
 // takes the display's size with it (1920x1080 docked), and a GLSL package made for 1x only keeps 1280x720.
+#if defined(__SWITCH__)
+extern "C" void RexSwitchPerfResolution(unsigned w, unsigned h);  // switch_perf.cpp
+#endif
+
 REXCVAR_DEFINE_BOOL(sa2_renut_dock_resolution, true, "SA2/Renderer",
                     "Renut's renderer: render at sa2_render_height_docked (1080 = 1920x1080) when docked and at "
                     "sa2_render_height_handheld (720 = the game's 1280x720) in handheld mode, switching at the next "
@@ -338,6 +342,10 @@ void LatchResolutionScaleLocked() {
     g_resolution_scale = scale;
     ++g_surface_epoch;
     g_resolution_latched = true;
+#if defined(__SWITCH__)
+    // The performance counter's resolution (switch_perf.cpp; Switch 2: L3 + R3).
+    RexSwitchPerfResolution(scale.Size(GuestScreenWidth()), scale.Size(720));
+#endif
   }
 }
 
@@ -569,7 +577,7 @@ void TransitionSurfaceLocked(HostSurface *surface, plume::RenderTextureLayout la
   if (!surface || !surface->texture || surface->layout == layout)
     return;
   // banjo-nx (2026-10-19, banjo_deko3d_barrier_lean): from one read layout to another: no barrier (textures.cpp).
-  if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(surface->layout) &&
+  if (ReadOnlyLayoutLean() && ReadOnlyLayout(surface->layout) &&
       ReadOnlyLayout(layout)) {
     surface->layout = layout;
     return;
@@ -652,7 +660,7 @@ void RetireDepthImageLocked(DepthImage &image) {
 void TransitionDepthImageLocked(DepthImage &image, plume::RenderTextureLayout layout) {
   if (!image.texture || image.layout == layout)
     return;
-  if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(image.layout) && ReadOnlyLayout(layout)) {
+  if (ReadOnlyLayoutLean() && ReadOnlyLayout(image.layout) && ReadOnlyLayout(layout)) {
     image.layout = layout;
     return;
   }

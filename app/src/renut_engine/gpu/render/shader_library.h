@@ -31,6 +31,16 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
 // dump directory and recompiles them into the cache. Once per hash.
 void CaptureMissingShader(const uint8_t *container, bool pixel_shader, uint64_t hash);
 
+// Switch 2 (2026-12-16, renut_vs_output_trim): the input locations a pixel shader reads, bit L for Location L (its
+// SPIR-V entry point lists only the inputs it uses); ~0u when unknown.
+uint32_t PixelShaderInputLocations(const ShaderCacheEntry &entry);
+// The vertex shader with its stores to the outputs at locations not in keep removed (replaced by OpNop): every
+// translated vertex shader writes all 29 of its outputs (the unwritten ones as zeros), and NVK gives each written
+// output room per vertex. nullptr when the shader could not be read (the caller keeps the whole one).
+std::unique_ptr<plume::RenderShader> CreateCachedShaderOutputs(plume::RenderDevice *device,
+                                                               const ShaderCacheEntry &entry, uint32_t keep,
+                                                               uint32_t *removed);
+
 // For the memory report: the decompressed shader cache kept in memory.
 uint64_t ShaderCacheHostBytes();
 

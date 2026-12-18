@@ -9,6 +9,7 @@
 #include <rex/ui/window_switch.h>
 
 #include <rex/cvar.h>
+#include <rex/platform.h>
 #include <rex/logging.h>
 #include <rex/ui/surface_switch.h>
 #include <rex/ui/switch_imgui_input.h>
@@ -19,6 +20,15 @@
 #include "rex/ui/switch_saltynx.h"
 
 REXCVAR_DECLARE(bool, input_xbox_layout);  // defined in switch_input_driver.cpp
+
+#if REX_PLATFORM_SWITCH2
+// Switch 2 (2026-12-14): the process is a Switch 1 application's, whose default display is 1280x720 in handheld mode,
+// but the Switch 2's screen is 1080p (Trishula's AW360_WINDOW=1080 does the same): the window, NWindow and swapchain
+// at this height in both modes; the render is upscaled to it (FSR 1, renut_fsr). 720 = the old behaviour.
+REXCVAR_DEFINE_INT32(switch2_output_height, 1080, "Switch",
+                     "Switch 2: output resolution, docked and handheld: 1080 (1920x1080) or 720 (1280x720)")
+    .range(720, 1080);
+#endif
 
 namespace rex::ui {
 
@@ -63,6 +73,12 @@ SwitchWindowedAppContext& WindowSwitch::switch_app_context() const {
  * The applet's resolution is only used if it agrees with the effective mode; otherwise the mode rules.
  */
 void WindowSwitch::QueryDisplayResolution(uint32_t& width_out, uint32_t& height_out) {
+#if REX_PLATFORM_SWITCH2
+  const bool full_hd = REXCVAR_GET(switch2_output_height) >= 1080;
+  width_out = full_hd ? 1920 : 1280;
+  height_out = full_hd ? 1080 : 720;
+  return;
+#endif
   const bool docked =
       rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console);
   s32 width = 0;
@@ -90,6 +106,12 @@ bool WindowSwitch::OpenImpl() {
 
   uint32_t width, height;
   QueryDisplayResolution(width, height);
+#if REX_PLATFORM_SWITCH2
+  // The swapchain takes the NWindow's size (plume's getWindowSize).
+  if (R_FAILED(nwindowSetDimensions(nwindow_, width, height))) {
+    REXLOG_WARN("WindowSwitch: nwindowSetDimensions {}x{} failed", width, height);
+  }
+#endif
   REXLOG_INFO("WindowSwitch: {} mode, display resolution {}x{}",
               rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console) ? "docked" : "handheld",
               width, height);

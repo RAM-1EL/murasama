@@ -63,6 +63,9 @@ namespace plume {
     // index of a texture handle (two instructions each). For a renderer whose indices are in range by construction.
     // Off by default.
     void SetVulkanPipelineRobustnessOff(bool enabled);
+    // Switch 2 (2026-12-14): whether the device was created with shaderFloat16 and shaderInt16 (half-precision
+    // shaders, -enable-16bit-types), for the renderer's FSR choice.
+    bool VulkanShaderFloat16();
     // Whether the device has VK_EXT_pipeline_robustness (after the device is created).
     struct RenderDevice;
     bool VulkanPipelineRobustnessAvailable(const RenderDevice *device);
@@ -187,6 +190,12 @@ namespace plume {
         virtual void setGraphicsDescriptorSetDynamic(RenderDescriptorSet *descriptorSet, uint32_t setIndex, const uint32_t *dynamicOffsets, uint32_t dynamicOffsetsCount) {
             (void)descriptorSet; (void)setIndex; (void)dynamicOffsets; (void)dynamicOffsetsCount;
             assert(false && "Dynamic descriptor offsets are not supported by this backend.");
+        }
+        // Switch 2 (2026-12-15, renut_merged_constant_binds): setCount sets from firstSet in one bind, each with one
+        // dynamic offset (offsets[i] for sets[i]). Only implemented by the Vulkan backend.
+        virtual void setGraphicsDescriptorSetsDynamic(RenderDescriptorSet *const *descriptorSets, uint32_t firstSet, uint32_t setCount, const uint32_t *dynamicOffsets) {
+            for (uint32_t i = 0; i < setCount; i++)
+                setGraphicsDescriptorSetDynamic(descriptorSets[i], firstSet + i, &dynamicOffsets[i], 1);
         }
         virtual void setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) = 0;
         virtual void setRaytracingPipelineLayout(const RenderPipelineLayout *pipelineLayout) = 0;

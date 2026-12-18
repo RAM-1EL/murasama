@@ -134,7 +134,13 @@ extern PPCFuncMapping PPCFuncMappings[];
 // Memory Access
 //=============================================================================
 
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
+#if REX_PLATFORM_SWITCH2
+// Switch 2 (kaiHEN): no mirror views. Physical memory sits once at base + 0xA0000000 and the 0xC0000000/0xE0000000
+// views fold onto it (Memory::Initialize): one table load per access (addr >> 29 picks the 512 MB slice) instead of
+// compares and selects. C0 view -> physical, E0 view -> physical + 4 KB (as on the 360). Trishula's layer.
+inline constexpr int64_t rex_phys_fold[8] = {0, 0, 0, 0, 0, 0, -0x20000000ll, -0x40000000ll + 0x1000};
+#define REX_PHYS_HOST_OFFSET(addr) (rex_phys_fold[(u32)(addr) >> 29])
+#elif REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64)
 #define REX_PHYS_HOST_OFFSET(addr) (((u32)(addr) >= 0xE0000000u) ? 0x1000u : 0u)
 #else
 #define REX_PHYS_HOST_OFFSET(addr) 0u
@@ -173,7 +179,13 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
 #define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
 #else
+#if REX_PLATFORM_SWITCH2
+// Switch 2: the same sum plus the physical views' fold (REX_PHYS_HOST_OFFSET above) of the 32-bit address.
+#define REX_ADDR_D(r, d) \
+  (base + (uint64_t)(u32)(r) + (int64_t)(d) + REX_PHYS_HOST_OFFSET((u32)(r) + (u32)(d)))
+#else
 #define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
+#endif
 #define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))
 #define REX_LOAD_D_U16(r, d) __builtin_bswap16(*(volatile u16*)REX_ADDR_D(r, d))
 #define REX_LOAD_D_U32(r, d) __builtin_bswap32(*(volatile u32*)REX_ADDR_D(r, d))

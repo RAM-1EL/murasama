@@ -7,6 +7,7 @@
  */
 
 #include <rex/audio/switch/switch_audio_system.h>
+#include <rex/platform.h>
 
 #include <algorithm>
 #include <array>
@@ -147,6 +148,14 @@ void SwitchAudioDriver::RequestFrame() {
 /* --- system ------------------------------------------------------------------ */
 
 struct SwitchAudioSystem::Output {
+#if REX_PLATFORM_SWITCH2
+  // audren (Trishula's output): one stereo voice, the mix buffers in one memory pool.
+  bool audren = false;
+  ::AudioDriver drv{};
+  std::array<AudioDriverWaveBuf, kBufferCount> waves{};
+  void* pool = nullptr;
+  size_t pool_bytes = 0;
+#endif
   Thread thread{};
   bool thread_created = false;
   std::atomic<bool> running{false};
@@ -206,6 +215,77 @@ bool SwitchAudioSystem::StartOutput() {
   REXLOG_INFO("SwitchAudioSystem: 187.5 Hz pump {}, {} frames queued", output->pump ? "active" : "off",
               output->frames_in_queue);
 
+#if REX_PLATFORM_SWITCH2
+  // Switch 2 (kaiHEN): audout is not used yet. Trishula plays through audren; whether audout is registered there is
+  // unverified, and a request for a service nobody registered leaves the caller waiting forever. So the output is
+  // silent, but it must exist: with no driver, the game's XAudio2Create failed, MGR skipped its sound system and its
+  // main thread then blocked for ever on that system's critical section (a null object) before the first frame. A
+  // thread takes one frame from every client each 256 samples at 48 kHz, as the console would play them, and drops it.
+  if (StartAudren(*output)) {
+    output_ = std::move(output);
+    output_->running = true;
+    Result rc_audren = threadCreate(
+        &output_->thread, [](void* arg) { static_cast<SwitchAudioSystem*>(arg)->AudrenThreadMain(); }, this,
+        nullptr, kOutputThreadStack, kOutputThreadPriority, -2);
+    if (R_SUCCEEDED(rc_audren)) {
+      output_->thread_created = true;
+      rc_audren = threadStart(&output_->thread);
+    }
+    if (R_SUCCEEDED(rc_audren)) {
+      REXLOG_INFO("SwitchAudioSystem: Switch 2: audren, 48 kHz stereo, {} buffers of {} samples", kBufferCount,
+                  kBufferSamples);
+      return true;
+    }
+    REXLOG_ERROR("SwitchAudioSystem: audren mixer thread failed: 0x{:08X}", rc_audren);
+    output_->running = false;
+    StopOutput();
+    output = std::make_unique<Output>();
+    output->pump = REXCVAR_GET(audio_switch_pump);
+    output->frames_in_queue = static_cast<size_t>(std::clamp(REXCVAR_GET(audio_switch_frames_in_queue), 2, 32));
+  }
+  REXLOG_WARN("SwitchAudioSystem: Switch 2: no audren, the game runs silent (frames taken at 48 kHz, dropped)");
+  output_ = std::move(output);
+  output_->running = true;
+  Result rc_silent = threadCreate(
+      &output_->thread,
+      [](void* arg) {
+        auto* self = static_cast<SwitchAudioSystem*>(arg);
+        Output& out = *self->output_;
+        std::array<float, SwitchAudioDriver::kChannelSamples * 2> scratch{};
+        const StereoFold fold = GetStereoFold();
+        const u64 interval = armNsToTicks(kPumpIntervalNs);
+        u64 deadline = armGetSystemTick() + interval;
+        while (out.running.load(std::memory_order_relaxed)) {
+          const u64 now = armGetSystemTick();
+          if (now < deadline) {
+            svcSleepThread(armTicksToNs(deadline - now));
+            continue;
+          }
+          deadline += interval;
+          if (now >= deadline) deadline = now + interval;  // late by more than a frame: no catch-up burst
+          if (out.pump) self->PumpTick();
+          std::lock_guard<std::mutex> guard(self->drivers_mutex_);
+          for (SwitchAudioDriver* driver : self->drivers_) {
+            driver->MixFrameInto(scratch.data(), fold, 0.0f, !out.pump);
+          }
+        }
+      },
+      this, nullptr, kOutputThreadStack, kOutputThreadPriority, -2);
+  if (R_FAILED(rc_silent)) {
+    REXLOG_ERROR("SwitchAudioSystem: threadCreate failed: 0x{:08X}", rc_silent);
+    output_->running = false;
+    StopOutput();
+    return false;
+  }
+  output_->thread_created = true;
+  if (R_FAILED(rc_silent = threadStart(&output_->thread))) {
+    REXLOG_ERROR("SwitchAudioSystem: threadStart failed: 0x{:08X}", rc_silent);
+    output_->running = false;
+    StopOutput();
+    return false;
+  }
+  return true;
+#endif
   Result rc = audoutInitialize();
   if (R_FAILED(rc)) {
     REXLOG_ERROR("SwitchAudioSystem: audoutInitialize failed: 0x{:08X}", rc);
@@ -279,6 +359,16 @@ void SwitchAudioSystem::StopOutput() {
     threadWaitForExit(&output_->thread);
     threadClose(&output_->thread);
   }
+#if REX_PLATFORM_SWITCH2
+  if (output_->audren) {
+    audrvClose(&output_->drv);
+    audrenExit();
+    std::free(output_->pool);
+    output_->audren = false;
+    output_.reset();
+    return;
+  }
+#endif
   if (output_->audout_started) {
     audoutStopAudioOut();
   }
@@ -334,9 +424,15 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   RexSwitchPerfAdd(21, saturated);
   RexSwitchPerfAdd(22, pico >= 0.98f ? 1 : 0);
   RexSwitchPerfMax(23, static_cast<u64>(std::min(pico, 100.0f) * 10000.0f));
+#if REX_PLATFORM_SWITCH2
+  armDCacheFlush(samples, kBufferBytes);
+  const bool queued = audrvVoiceAddWaveBuf(&output.drv, 0, &output.waves[buffer_index]);
+  Result rc = queued ? 0 : MAKERESULT(Module_Libnx, LibnxError_BadInput);
+#else
   output.buffers[buffer_index].data_size = kBufferBytes;
   output.buffers[buffer_index].data_offset = 0;
   Result rc = audoutAppendAudioOutBuffer(&output.buffers[buffer_index]);
+#endif
   RexSwitchPerfAdd(24, frames_mixed);
   RexSwitchPerfAdd(25, frames_missing);
   if (R_SUCCEEDED(rc)) {
@@ -360,6 +456,92 @@ void SwitchAudioSystem::PumpTick() {
     }
   }
 }
+
+#if REX_PLATFORM_SWITCH2
+// Trishula's audren setup: one renderer, one stereo 16-bit voice on the default device sink, the wave buffers in
+// one pool (output.samples point into it, so FillAndAppend writes where the DSP reads).
+bool SwitchAudioSystem::StartAudren(Output& output) {
+  static const AudioRendererConfig cfg = {
+      .output_rate = AudioRendererOutputRate_48kHz,
+      .num_voices = 4,
+      .num_effects = 0,
+      .num_sinks = 1,
+      .num_mix_objs = 1,
+      .num_mix_buffers = 2,
+  };
+  static const u8 sink_channels[2] = {0, 1};
+  Result rc = audrenInitialize(&cfg);
+  if (R_FAILED(rc)) {
+    REXLOG_ERROR("SwitchAudioSystem: audrenInitialize failed: 0x{:08X}", rc);
+    return false;
+  }
+  rc = audrvCreate(&output.drv, &cfg, 2);
+  if (R_FAILED(rc)) {
+    REXLOG_ERROR("SwitchAudioSystem: audrvCreate failed: 0x{:08X}", rc);
+    audrenExit();
+    return false;
+  }
+  output.pool_bytes = (size_t(kBufferBytes) * kBufferCount + AUDREN_MEMPOOL_ALIGNMENT - 1) &
+                      ~size_t(AUDREN_MEMPOOL_ALIGNMENT - 1);
+  output.pool = std::aligned_alloc(AUDREN_MEMPOOL_ALIGNMENT, output.pool_bytes);
+  if (!output.pool) {
+    audrvClose(&output.drv);
+    audrenExit();
+    return false;
+  }
+  std::memset(output.pool, 0, output.pool_bytes);
+  armDCacheFlush(output.pool, output.pool_bytes);
+  const int pool = audrvMemPoolAdd(&output.drv, output.pool, output.pool_bytes);
+  audrvMemPoolAttach(&output.drv, pool);
+  audrvDeviceSinkAdd(&output.drv, AUDREN_DEFAULT_DEVICE_NAME, 2, sink_channels);
+  audrvUpdate(&output.drv);
+  audrenStartAudioRenderer();
+  audrvVoiceInit(&output.drv, 0, 2, PcmFormat_Int16, 48000);
+  audrvVoiceSetDestinationMix(&output.drv, 0, AUDREN_FINAL_MIX_ID);
+  audrvVoiceSetMixFactor(&output.drv, 0, 1.0f, 0, 0);
+  audrvVoiceSetMixFactor(&output.drv, 0, 0.0f, 0, 1);
+  audrvVoiceSetMixFactor(&output.drv, 0, 0.0f, 1, 0);
+  audrvVoiceSetMixFactor(&output.drv, 0, 1.0f, 1, 1);
+  audrvVoiceStart(&output.drv, 0);
+  for (size_t b = 0; b < kBufferCount; ++b) {
+    output.samples[b] = reinterpret_cast<s16*>(static_cast<uint8_t*>(output.pool) + b * kBufferBytes);
+    AudioDriverWaveBuf& wave = output.waves[b];
+    std::memset(&wave, 0, sizeof(wave));
+    wave.data_raw = output.pool;
+    wave.size = output.pool_bytes;
+    wave.start_sample_offset = int32_t(b * kBufferSamples);
+    wave.end_sample_offset = int32_t((b + 1) * kBufferSamples);
+  }
+  output.audren = true;
+  return true;
+}
+
+// The mixer: every free (or played) buffer is mixed and queued; the DSP's frame (5 ms) paces the loop, and the pump
+// (audio_switch_pump) asks the game for frames at 48 kHz in between, as the audout loop does.
+void SwitchAudioSystem::AudrenThreadMain() {
+  Output& output = *output_;
+  const u64 interval = armNsToTicks(kPumpIntervalNs);
+  u64 deadline = armGetSystemTick() + interval;
+  while (output.running.load(std::memory_order_relaxed)) {
+    for (size_t b = 0; b < kBufferCount; ++b) {
+      const auto state = output.waves[b].state;
+      if (state == AudioDriverWaveBufState_Free || state == AudioDriverWaveBufState_Done) {
+        FillAndAppend(b);
+      }
+    }
+    audrvUpdate(&output.drv);
+    audrenWaitFrame();
+    if (output.pump) {
+      const u64 now = armGetSystemTick();
+      while (now >= deadline) {
+        PumpTick();
+        deadline += interval;
+      }
+      if (now >= deadline + interval) deadline = now + interval;
+    }
+  }
+}
+#endif
 
 void SwitchAudioSystem::OutputThreadMain() {
   Output& output = *output_;

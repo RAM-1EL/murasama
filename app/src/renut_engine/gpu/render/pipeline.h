@@ -37,6 +37,9 @@ struct DrawPushConstants {
   uint64_t vertex_constants;
   uint64_t pixel_constants;
   uint64_t shared_constants;
+  // Switch 2 (2026-12-15, renut_vertex_base_push): shader_common.h's PushConstants::VertexBase.
+  uint32_t vertex_base;
+  uint32_t vertex_base_pad;
 };
 
 // banjo-nx: sets 5-7 of the draw layout on Vulkan, one dynamic uniform buffer each (render/upload_ring.h): the

@@ -29,10 +29,253 @@
 #include <rex/sys_counters.h>
 
 #include "global_lock_spin.h"
+#include <rex/ui/switch_boot_mark.h>
+
+#if REX_PLATFORM_SWITCH2
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+// Switch 2 port: what each guest thread waits on, for the stall report in boot.txt (switch_perf.cpp). kaiHEN gives no
+// debugger: a black screen with every thread idle needs to say which objects the game's threads block on.
+namespace {
+struct WaitSlot {
+  std::atomic<uint64_t> since_ns{0};  // 0 = not waiting
+  uint32_t thread_id = 0;
+  uint32_t lr = 0;
+  uint32_t count = 0;
+  uint32_t type[2] = {};
+  uint32_t handle[2] = {};
+  int64_t timeout_ms = -1;
+  char thread[24] = {};
+  char object[2][20] = {};
+  std::atomic<uint32_t> sleeps{0};  // KeDelayExecutionThread calls (XThread::Delay)
+  uint32_t sleeps_reported = 0;
+  uint32_t sleeps_logged = 0;  // Switch 2 (2026-12-15): RexSwitchSleepReport's own mark
+  uint32_t sleep_lr = 0;
+  uint32_t sleep_ms = 0;
+  uint32_t guest_thread = 0;  // the thread's KTHREAD (critical section owners name it)
+  // The critical section it waits for (RtlEnterCriticalSection), 0 if none.
+  uint32_t cs = 0, cs_owner = 0, cs_lr = 0;
+  int32_t cs_lock = 0, cs_recursion = 0;
+};
+constexpr uint32_t kWaitSlots = 64;
+WaitSlot g_wait_slots[kWaitSlots];
+std::atomic<uint32_t> g_wait_slot_count{0};
+thread_local int t_wait_slot = -2;
+
+uint64_t NowNs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+
+WaitSlot* CurrentSlot(uint32_t* lr) {
+  if (t_wait_slot == -2) {
+    const uint32_t i = g_wait_slot_count.fetch_add(1, std::memory_order_relaxed);
+    t_wait_slot = i < kWaitSlots ? int(i) : -1;
+  }
+  if (t_wait_slot < 0) return nullptr;
+  WaitSlot* slot = &g_wait_slots[t_wait_slot];
+  auto* thread = rex::system::XThread::GetCurrentThread();
+  slot->thread_id = thread ? thread->thread_id() : 0;
+  slot->guest_thread = thread ? thread->guest_object() : 0;
+  std::snprintf(slot->thread, sizeof(slot->thread), "%s", thread ? thread->name().c_str() : "host");
+  *lr = 0;
+  if (auto* ts = rex::runtime::ThreadState::Get()) {
+    if (ts->context()) *lr = uint32_t(ts->context()->lr);
+  }
+  return slot;
+}
+
+struct WaitMark {
+  WaitSlot* slot = nullptr;
+  WaitMark(rex::system::XObject* const* objects, uint32_t count, const uint64_t* timeout) {
+    uint32_t lr = 0;
+    slot = CurrentSlot(&lr);
+    if (!slot) return;
+    slot->lr = lr;
+    slot->count = count;
+    for (uint32_t k = 0; k < 2; ++k) {
+      slot->type[k] = k < count ? uint32_t(objects[k]->type()) : 0;
+      slot->handle[k] = k < count ? uint32_t(objects[k]->handle()) : 0;
+      std::snprintf(slot->object[k], sizeof(slot->object[k]), "%s", k < count ? objects[k]->name().c_str() : "");
+    }
+    slot->timeout_ms = timeout ? int64_t(*timeout < 0 ? -int64_t(*timeout) / 10000 : 0) : -1;
+    slot->since_ns.store(NowNs(), std::memory_order_release);
+  }
+  ~WaitMark() {
+    if (slot) {
+      slot->since_ns.store(0, std::memory_order_release);
+      slot->cs = 0;
+    }
+  }
+};
+}  // namespace
+
+// xeEnterCriticalSection, just before its full wait: which section, who owns it, and the game's call site.
+extern "C" void RexSwitchNoteCritSec(uint32_t cs, uint32_t owner, int32_t lock, int32_t recursion, uint32_t lr) {
+  uint32_t ignored = 0;
+  WaitSlot* slot = CurrentSlot(&ignored);
+  if (!slot) return;
+  slot->cs_owner = owner;
+  slot->cs_lock = lock;
+  slot->cs_recursion = recursion;
+  slot->cs_lr = lr;
+  slot->cs = cs;
+}
+
+// MGR's main thread blocks in RtlEnterCriticalSection on the section whose address the game keeps at 0x83664BF0
+// (sub_825550A8 -> sub_82589268): its words as the guest sees them.
+extern "C" int RexSwitchCritSecDump(char* out, int size) {
+  auto* memory = REX_KERNEL_MEMORY();
+  if (!memory) return 0;
+  const uint32_t cs = rex::byte_swap(*memory->TranslateVirtual<const uint32_t*>(0x83664BF0u));
+  if (!cs) return std::snprintf(out, size_t(size), "critical section at [83664BF0]: null");
+  const uint8_t* p = memory->TranslateVirtual<const uint8_t*>(cs);
+  auto be32 = [p](int o) { return rex::byte_swap(*reinterpret_cast<const uint32_t*>(p + o)); };
+  const int32_t lock_native = *reinterpret_cast<const int32_t*>(p + 0x10);
+  return std::snprintf(out, size_t(size),
+                       "critical section at [83664BF0] = %08X: header %08X %08X %08X %08X, lock count %d (native), "
+                       "recursion %d, owner %08X",
+                       cs, be32(0), be32(4), be32(8), be32(12), lock_native, int32_t(be32(0x14)), be32(0x18));
+}
+
+// The watch in switch_perf.cpp (StallWatch): the host bytes of that critical section, once the game has made it.
+extern "C" const uint8_t* RexSwitchWatchedCs(uint32_t* guest) {
+  auto* kernel = rex::system::kernel_state();
+  if (!kernel) return nullptr;
+  auto* memory = kernel->memory();
+  if (!memory || !memory->virtual_membase()) return nullptr;
+  const uint32_t cs = rex::byte_swap(*memory->TranslateVirtual<const uint32_t*>(0x83664BF0u));
+  if (!cs) return nullptr;
+  *guest = cs;
+  return memory->TranslateVirtual<const uint8_t*>(cs);
+}
+
+// Temporary marks in the generated code (switch2 diagnosis of the hang before the first frame): the first three
+// passes of each.
+extern "C" void RexGuestMark(const char* what, unsigned value) {
+  static const char* seen[64];
+  static uint8_t counts[64];
+  static std::atomic<int> lock{0};
+  while (lock.exchange(1, std::memory_order_acquire)) {
+  }
+  int i = 0;
+  for (; i < 64 && seen[i] && seen[i] != what; ++i) {
+  }
+  bool log = false;
+  if (i < 64) {
+    if (!seen[i]) seen[i] = what;
+    if (counts[i] < 3) {
+      ++counts[i];
+      log = true;
+    }
+  }
+  lock.store(0, std::memory_order_release);
+  if (!log) return;
+  char line[160];
+  std::snprintf(line, sizeof(line), "guest: %s %08X", what, value);
+  RexBootMark(line);
+}
+
+// XThread::Delay (KeDelayExecutionThread): a thread that polls with sleeps never waits a second on one object.
+extern "C" void RexSwitchNoteSleep(uint32_t ms) {
+  uint32_t lr = 0;
+  WaitSlot* slot = CurrentSlot(&lr);
+  if (!slot) return;
+  slot->sleep_lr = lr;
+  slot->sleep_ms = ms;
+  slot->sleeps.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Switch 2 (2026-12-15): the guest threads that slept (KeDelayExecutionThread) since the last call, for the profiler's
+// 10-second report: in Blade Mode's heaviest scenes ~340 sleeps of ~1 ms a second appeared. Returns the length written.
+extern "C" int RexSwitchSleepReport(char* out, int size) {
+  int n = 0;
+  if (size > 0) out[0] = 0;
+  const uint32_t used = std::min(g_wait_slot_count.load(std::memory_order_relaxed), kWaitSlots);
+  for (uint32_t i = 0; i < used && n < size - 1; ++i) {
+    WaitSlot& s = g_wait_slots[i];
+    const uint32_t sleeps = s.sleeps.load(std::memory_order_relaxed);
+    if (sleeps == s.sleeps_logged) continue;
+    const int w = std::snprintf(out + n, size_t(size - n), "%s%s %u (last %u ms, lr %08X)", n ? "; " : "", s.thread,
+                                sleeps - s.sleeps_logged, s.sleep_ms, s.sleep_lr);
+    if (w > 0) n += w;
+    s.sleeps_logged = sleeps;
+  }
+  return std::min(n, size - 1);
+}
+
+// The threads waiting for more than a second, one entry each, and those that slept since the last report; returns
+// the length written.
+extern "C" int RexSwitchWaitReport(char* out, int size) {
+  int n = 0;
+  const uint64_t now = NowNs();
+  const uint32_t used = std::min(g_wait_slot_count.load(std::memory_order_relaxed), kWaitSlots);
+  for (uint32_t i = 0; i < used && n < size - 1; ++i) {
+    WaitSlot& s = g_wait_slots[i];
+    const uint32_t sleeps = s.sleeps.load(std::memory_order_relaxed);
+    if (sleeps != s.sleeps_reported) {
+      const int w = std::snprintf(out + n, size_t(size - n), "\n       %s (id %u) slept %u times (last %u ms, lr %08X)",
+                                  s.thread, s.thread_id, sleeps - s.sleeps_reported, s.sleep_ms, s.sleep_lr);
+      if (w > 0) n += w;
+      s.sleeps_reported = sleeps;
+      if (n >= size - 1) break;
+    }
+    const uint64_t since = s.since_ns.load(std::memory_order_acquire);
+    if (!since || now - since < 1000000000ull) continue;
+    int w = std::snprintf(out + n, size_t(size - n), "\n       %s (id %u, kthread %08X) waits %.0f s, lr %08X, %u object(s):", s.thread,
+                          s.thread_id, s.guest_thread, double(now - since) / 1e9, s.lr, s.count);
+    if (w > 0) n += w;
+    for (uint32_t k = 0; k < s.count && k < 2 && n < size - 1; ++k) {
+      w = std::snprintf(out + n, size_t(size - n), " type %u handle %08X \"%s\"", s.type[k], s.handle[k],
+                        s.object[k]);
+      if (w > 0) n += w;
+    }
+    if (s.cs && n < size - 1) {
+      const char* owner = "no live thread";
+      for (uint32_t j = 0; j < used; ++j) {
+        if (g_wait_slots[j].guest_thread && g_wait_slots[j].guest_thread == s.cs_owner) {
+          owner = g_wait_slots[j].thread[0] ? g_wait_slots[j].thread : "a thread without a name";
+          break;
+        }
+      }
+      w = std::snprintf(out + n, size_t(size - n),
+                        " = critical section %08X (game call lr %08X), owner %08X (%s), lock count %d, recursion %d",
+                        s.cs, s.cs_lr, s.cs_owner, owner, s.cs_lock, s.cs_recursion);
+      if (w > 0) n += w;
+    }
+    if (s.timeout_ms >= 0 && n < size - 1) {
+      w = std::snprintf(out + n, size_t(size - n), " (timeout %lld ms)", (long long)s.timeout_ms);
+      if (w > 0) n += w;
+    }
+  }
+  if (n >= size) n = size - 1;
+  return n;
+}
+#define REX_SWITCH2_WAIT_MARK(objects, count, timeout) WaitMark rex_wait_mark_((objects), (count), (timeout))
+#else
+#define REX_SWITCH2_WAIT_MARK(objects, count, timeout) ((void)0)
+#endif
 
 namespace rex::system {
 
 void ApplyGuestCoreLayoutAtWait();  // sa2-nx (2026-10-20): xthread.cpp, RexSetGuestThreadCoreLayout
+// Switch 2 (2026-12-14): xthread.cpp, the hitch log's measure of the guest main thread's waits.
+bool IsGuestMainThread();
+void NoteGuestMainWait(uint64_t ns);
+namespace {
+struct GuestMainWaitTimer {
+  bool on = IsGuestMainThread();
+  std::chrono::steady_clock::time_point t0 = on ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+  ~GuestMainWaitTimer() {
+    if (on)
+      NoteGuestMainWait(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - t0).count()));
+  }
+};
+}  // namespace
 
 XObject::XObject(Type type) : kernel_state_(nullptr), pointer_ref_count_(1), type_(type) {
   handles_.reserve(10);
@@ -198,6 +441,7 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                        uint64_t* opt_timeout) {
   ApplyGuestCoreLayoutAtWait();  // sa2-nx (2026-10-20)
+  GuestMainWaitTimer main_wait_timer;  // Switch 2 (2026-12-14): the hitch log
   REX_SYS_CENSUS(rex::syscount::kCensusWait, 1);
   auto wait_handle = GetWaitHandle();
   if (!wait_handle) {
@@ -210,6 +454,8 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
                                 : std::chrono::milliseconds::max();
 
   XThread::CheckTitleTermination();
+  XObject* self = this;
+  REX_SWITCH2_WAIT_MARK(&self, 1, opt_timeout);
   auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
   XThread::CheckTitleTermination();
   switch (result) {
@@ -233,10 +479,12 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
                                 uint32_t processor_mode, uint32_t alertable,
                                 uint64_t* opt_timeout) {
   ApplyGuestCoreLayoutAtWait();  // sa2-nx (2026-10-20)
+  GuestMainWaitTimer main_wait_timer;  // Switch 2 (2026-12-14): the hitch log
   auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
                                       TimeoutTicksToMs(*opt_timeout)))
                                 : std::chrono::milliseconds::max();
 
+  REX_SWITCH2_WAIT_MARK(&wait_object, 1, opt_timeout);
   auto result =
       rex::thread::SignalAndWait(signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
                                  alertable ? true : false, timeout_ms);
@@ -261,6 +509,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
                                uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout) {
   ApplyGuestCoreLayoutAtWait();  // sa2-nx (2026-10-20)
+  GuestMainWaitTimer main_wait_timer;  // Switch 2 (2026-12-14): the hitch log
   std::vector<rex::thread::WaitHandle*> wait_handles(count);
   for (size_t i = 0; i < count; ++i) {
     wait_handles[i] = objects[i]->GetWaitHandle();
@@ -272,6 +521,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
                                 : std::chrono::milliseconds::max();
 
   XThread::CheckTitleTermination();
+  REX_SWITCH2_WAIT_MARK(objects, count, opt_timeout);
   if (wait_type) {
     auto result =
         rex::thread::WaitAny(std::move(wait_handles), alertable ? true : false, timeout_ms);

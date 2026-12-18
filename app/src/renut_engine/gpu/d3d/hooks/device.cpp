@@ -69,6 +69,7 @@ extern std::atomic<uint64_t> g_sa2_game_frames;
 REXCVAR_DECLARE(bool, sa2_renut_gamma_ramp);  // sa2-nx (2026-10-20): backend/present.cpp
 // sa2-nx (2026-10-20, sa2_renut_core_layout): the SDK's core layout (system/xthread.cpp).
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred);
+extern "C" void RexSetGuestMainThreadPriority(int priority);  // Switch 2 (2026-12-15)
 
 // Kernel exports the device code uses.
 REX_IMPORT(__imp__rex_GetCurrentThreadId, GuestGetCurrentThreadId, u32());
@@ -613,8 +614,10 @@ u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 /*type*/, u32 /*no_kick*/) {
     if (!render_thread::WaitForFenceProgress(std::chrono::milliseconds(2)))
       break;  // no render thread: nothing would complete it
   }
-  renut::frame_stats::OnGameThreadWait(
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting).count());
+  const auto fence_waited = std::chrono::steady_clock::now() - waiting;
+  render_thread::NoteSyncWait(render_thread::SyncWait::GuestFence,
+                              uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(fence_waited).count()));
+  renut::frame_stats::OnGameThreadWait(std::chrono::duration<double, std::milli>(fence_waited).count());
   return 0;
 }
 
@@ -875,7 +878,24 @@ REXCVAR_DEFINE_BOOL(sa2_renut_core_layout, true, "SA2/Renderer",
                     "core 1), so no game thread time-slices with it. Off: every guest thread on any core, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Switch 2 (2026-12-15): MGR's main thread (the Swap caller) works 15-40 % of a core and waits for the game's worker
+// threads (Havok, jobs), each 20-45 % of a core, spread in turn over cores 2-5 whatever their load: one core reached
+// ~94 % with two of them and the record worker while cores 0 and 1 were half idle, and two ready threads at 0x3B on
+// one core take turns. With this the worker threads may run on all six cores (still preferring 2-5: Horizon moves a
+// ready thread onto a free core), and the main thread runs one step above them on core 0, so none holds it; the
+// render thread (0x2C) and the record worker (0x2D) preempt them on cores 1 and 5 as before.
+REXCVAR_DEFINE_BOOL(renut_core_layout_six, false, "SA2/Renderer",
+                    "Switch 2: the game's worker threads on all six cores (preferring 2-5) instead of 2-5, and the "
+                    "guest main thread one priority step above them (0x3A) on core 0")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+#if defined(__SWITCH2__)
+extern "C" void RexSwitchPerfCount(unsigned id);
+#endif
 void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
+#if defined(__SWITCH2__)
+  RexSwitchPerfCount(63);  // Switch 2 port: the game's own swaps, for the stall report (switch_perf.cpp)
+#endif
   // sa2-nx (2026-10-20, sa2_renut_core_layout, the Switch): once, the guest main thread (SA2's game and drawing thread,
   // about a core of work in City Escape) alone on core 0, the other guest threads on cores 1-2 (preferring 2: the
   // render thread is pinned to core 1 at a higher priority). Before, every guest thread could run on any core, and at
@@ -885,9 +905,20 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     core_layout_done = true;
 #if REX_PLATFORM_SWITCH
     if (REXCVAR_GET(sa2_renut_core_layout)) {
+#if REX_PLATFORM_SWITCH2
+      // Switch 2 (kaiHEN, six cores): the main thread alone on core 0, the render thread on core 1 (banjo_ring_core),
+      // the other guest threads on cores 2-5, as Trishula places Asura's.
+      const bool six = REXCVAR_GET(renut_core_layout_six);
+      if (six)
+        RexSetGuestMainThreadPriority(0x3A);  // one above REX_SWITCH_PRIO_GUEST
+      const uint32_t moved = RexSetGuestThreadCoreLayout(0, six ? 0x3F : 0x3C, 2);
+      RGPU_INFO("[renut] sa2_renut_core_layout: the guest main thread on core 0{}, the other guest threads on cores "
+                  "{} ({} threads set)", six ? " at priority 0x3A" : "", six ? "0-5, preferring 2-5 (renut_core_layout_six)" : "2-5", moved);
+#else
       const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x6, 2);
       RGPU_INFO("[renut] sa2_renut_core_layout: the guest main thread on core 0, the other guest threads on cores "
                   "1-2 ({} threads set)", moved);
+#endif
     }
 #endif
   }
@@ -936,19 +967,26 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
 
   render_thread::QueueFrame([front_buffer, swap_ordinal, device_va, completed_swap] {
     PresentImage image;
+    render_thread::StageStart();  // Switch 2: mgr_slow_frame_ms
     {
       std::lock_guard lock(State().mutex);
+      render_thread::StageMark("renderer lock");
       image = FrontBufferImageLocked(front_buffer);
       if (image.texture)
         State().last_front_buffer = front_buffer;
+      render_thread::StageMark("front buffer");
       AdvanceTextureFrameLocked();
+      render_thread::StageMark("textures' upkeep");
       AdvanceStreamCacheFrameLocked();
+      render_thread::StageMark("streams' upkeep");
       LatchResolutionScaleLocked();
     }
     MaybeReportMemory();
+    render_thread::StageMark("scale and memory report");
     // The front buffer is the texture the game resolved the frame into.
     Video::NotePresentingSwap(swap_ordinal);  // banjo-nx (2026-10-20): the probe's "input -> GPU done"
     Video::Present(image.texture ? &image : nullptr);
+    render_thread::StageMark("rest of the present");
     // MGR's engine polls sub_826B2FC0: submitted (+16968) - displayed (+16976).
     // The Xbox vblank handler advanced the latter. With no GPU interrupt, publish
     // completion here, after this frame has consumed its buffers and presented.
@@ -960,6 +998,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
       std::lock_guard lock(State().mutex);
       ::renut::gpu::SyncPipelineListLocked();  // banjo-nx (2026-10-20): the list's new records to the card
     }
+    render_thread::StageMark("pipeline list to the card");
+    render_thread::StageEnd(swap_ordinal);
     rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
     banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
   });

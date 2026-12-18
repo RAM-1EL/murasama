@@ -67,6 +67,13 @@ REXCVAR_DEFINE_BOOL(mgr_renut_diag_original_draw, false, "MGR/Diagnostics",
                     "Diagnostic only: retain original Draw CPU state updates before the reNut snapshot")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 std::filesystem::path MgrShaderDumpDirectory();  // mgr_shader_dump.cpp
+void MgrObjectCensusTick(const uint8_t* base);      // mgr_object_census.cpp
+void MgrCollisionCensusTick();                      // mgr_collision_census.cpp
+void MgrCutCensusTick();                            // mgr_cut_census.cpp
+void MgrFrameStatsTick();                           // mgr_cut_census.cpp
+void MgrShadowCensusTick();                         // mgr_shadow_census.cpp
+void MgrNativeUtilsTick();                          // mgr_native_utils.cpp
+void MgrSkeletonCensusTick();                       // mgr_native_utils.cpp
 
 namespace {
 
@@ -248,6 +255,13 @@ REX_HOOK_RAW(sub_826B3510) {  // D3DDevice_Swap
         .write(reinterpret_cast<const char*>(memory->TranslatePhysical(0)), 0x20000000);
     REXLOG_INFO("[shaders] wrote heap_40000000.bin and phys_00000000.bin");
   }
+  MgrObjectCensusTick(base);
+  MgrCollisionCensusTick();
+  MgrCutCensusTick();
+  MgrFrameStatsTick();
+  MgrShadowCensusTick();
+  MgrNativeUtilsTick();
+  MgrSkeletonCensusTick();
   SA2_RENUT_YIELD_SHARED(sub_826B3510);
   __imp__sub_826B3510(ctx, base);
   g_sa2_game_frames.fetch_add(1, std::memory_order_relaxed);

@@ -385,10 +385,10 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "banjo_gpu_depth_words_view; 14 banjo_renut_record_worker; 15 banjo_deko3d_light_branch, 16 "
                      "banjo_deko3d_gpr32 and 17 banjo_deko3d_skin_once (2026-10-20: the key on; the off half's "
                      "pipelines are built without its constant); 18 banjo_deko3d_eager_kicks (19, banjo_late_input_gpu, "
-                     "removed). The part is "
+                     "removed); 20 renut_cost_probe (Switch 2: the off half plays its commands twice). The part is "
                      "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
                      "both halves' frame rate, render thread and GPU time")
-    .range(0, 18);
+    .range(0, 20);
 REXCVAR_DEFINE_INT32(banjo_renut_ab_s, 4, "Banjo", "Renut's renderer: the half-period of banjo_renut_ab_target, in seconds")
     .range(1, 60);
 REXCVAR_DEFINE_BOOL(banjo_renut_push_point_only, true, "Banjo/Enhancements",
@@ -485,6 +485,10 @@ REXCVAR_DEFINE_BOOL(banjo_renut_precise_barriers, true, "Banjo/Enhancements",
                     "Renut's renderer (Vulkan): plume's barriers take their access masks from the layouts and the "
                     "declared accesses instead of MEMORY_READ | MEMORY_WRITE on both sides, which NVK turns into "
                     "cache flushes and invalidations at every barrier. Same ordering for every access that exists");
+
+#if REX_PLATFORM_SWITCH
+extern "C" void RexSwitchPerfNameCurrentThread(const char* name);  // sdk/src/ui/switch_perf.cpp
+#endif
 
 namespace banjo::renut_gpu {
 
@@ -624,6 +628,7 @@ const char *AbName(int target) {
   case 16: return "banjo_deko3d_gpr32";
   case 17: return "banjo_deko3d_skin_once";
   case 18: return "banjo_deko3d_eager_kicks";
+  case 20: return "renut_cost_probe (off half: commands twice)";
   default: return "none";
   }
 }
@@ -735,6 +740,8 @@ void StatsGameFrame() {
     };
     REXLOG_INFO("[renut A/B] {} (target {}): on {}; off {}", AbName(target), target, line(on), line(off));
     g_stats.halves[0] = g_stats.halves[1] = {};
+    if (target == 20)
+      record::CostProbeNext();  // Switch 2 (2026-12-16): the next kind of command, logged
   }
   ReportNvk();
   record::Report(static_cast<int>(since + 0.5));  // banjo_renut_record_worker (package 28b)
@@ -749,6 +756,28 @@ void StatsGameFrame() {
               g_kind_depth_plain.exchange(0, std::memory_order_relaxed),
               g_depth_only_draws.exchange(0, std::memory_order_relaxed),
               g_kind_nothing.exchange(0, std::memory_order_relaxed), g_kind_partial.exchange(0, std::memory_order_relaxed));
+  {
+    extern std::atomic<uint64_t> g_exact_by_size[4][3];
+    static const char *const kSizes[4] = {"under 4 KB", "4-64 KB", "64 KB-1 MB", "1 MB+"};
+    std::string line;
+    for (int c = 0; c < 4; ++c) {
+      const uint64_t n = g_exact_by_size[c][0].exchange(0, std::memory_order_relaxed);
+      const uint64_t b = g_exact_by_size[c][1].exchange(0, std::memory_order_relaxed);
+      const uint64_t st = g_exact_by_size[c][2].exchange(0, std::memory_order_relaxed);
+      line += fmt::format("{}{}: {} checks, {:.1f} MB, {} changed", c ? "; " : "", kSizes[c], n,
+                          double(b) / 1048576.0, st);
+    }
+    REXLOG_INFO("[renut] stream checks by size: {}", line);
+  }
+  {
+    extern std::atomic<uint64_t> g_depth_only_rejects[7];
+    uint64_t r[7];
+    for (int i = 0; i < 7; ++i)
+      r[i] = g_depth_only_rejects[i].exchange(0, std::memory_order_relaxed);
+    REXLOG_INFO("[renut] depth-only rejects (banjo_gpu_depth_only): no depth/entry/off {}, colour mask {}, kills "
+                "pixels {}, writes depth {}, memexport {}, alpha test {}, alpha to coverage {}",
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+  }
   REXLOG_INFO("[renut] depth resolve words: {} binds through the resolve's own texture (banjo_gpu_depth_words_view), "
               "{} with the copy (made only when resolved since); {} binds of a depth resolve's float target; {} colour "
               "resolves drawn (banjo_deko3d_draw_resolves); resolves of an unchanged source not done again "
@@ -1017,6 +1046,12 @@ void CountDepthOnly() {
   g_depth_only_draws.fetch_add(1, std::memory_order_relaxed);
 }
 
+std::atomic<uint64_t> g_depth_only_rejects[7]{};
+void CountDepthOnlyReject(int reason) {
+  if (reason >= 0 && reason < 7)
+    g_depth_only_rejects[reason].fetch_add(1, std::memory_order_relaxed);
+}
+
 
 
 
@@ -1030,7 +1065,18 @@ void CountBoolSpec(BoolSpecEvent event) {
 }
 
 
+// Switch 2 (2026-12-14): the exact checks by stream size (under 4 KB, 4-64 KB, 64 KB-1 MB, 1 MB and more): checks,
+// bytes read and changes found, to size a hybrid rule (audit B1).
+std::atomic<uint64_t> g_exact_by_size[4][3]{};
+
 void CountExactCheck(uint64_t bytes, bool stale, bool repeat_in_frame) {
+  {
+    const int c = bytes < 4096 ? 0 : bytes < 65536 ? 1 : bytes < (1u << 20) ? 2 : 3;
+    Bump(g_exact_by_size[c][0], 1);
+    Bump(g_exact_by_size[c][1], bytes);
+    if (stale)
+      Bump(g_exact_by_size[c][2], 1);
+  }
   Bump(g_exact_checks, 1);
   Bump(g_exact_bytes, bytes);
   if (stale)
@@ -1311,6 +1357,7 @@ uint64_t PmullHash(const void *data, size_t size, uint64_t seed) {
 void OnRenderThreadStart() {
 #if REX_PLATFORM_SWITCH
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kRenderThreadPriority);
+  RexSwitchPerfNameCurrentThread("renut render");
   const int32_t core = REXCVAR_GET(banjo_ring_core);
   const bool core_ok = core < 0 || RexSwitchPinCurrentThreadToCore(int(core));
   REXLOG_INFO("[renut] render thread at priority 0x{:X}{}, {} (banjo_ring_core), now on core {}",

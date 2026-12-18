@@ -39,11 +39,13 @@
  * libraries, and the wrappers have to be defined before libnx.a enters the link.
  */
 
+#include <rex/ui/switch_boot_mark.h>
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,7 @@
 #include "rex/ui/switch_apm.h"
 #include "rex/ui/switch_saltynx.h"
 #include "rex/ui/switch_sysclk.h"
+#include "rex/ui/switch_perf_hud.h"
 
 #include <string_view>
 
@@ -91,6 +94,8 @@ Result __real_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 void __real_svcSleepThread(s64 nano);
 }
 
+extern "C" int RexSwitchSleepReport(char* out, int size);  // Switch 2 (2026-12-15), xobject.cpp
+extern "C" int RexGuestCoreBalanceEnabled();              // Switch 2 (2026-12-15), xthread.cpp
 namespace {
 
 constexpr size_t kMaxThreads = 160;
@@ -128,8 +133,25 @@ struct Slot {
   u64 last_ticks = 0;
   bool busy = true;
   double cpu = 0.0;
+  // The performance counter's own interval (HudStep), apart from the report's.
+  u32 hud_seen = 0;
+  u64 hud_last = 0;
 };
 Slot g_slots[kMaxThreads];
+#if defined(__SWITCH2__)
+// guest_core_balance (BalanceGuestCores): the moves so far and the last one, for the report.
+char g_balance_last[256] = "";
+u32 g_balance_moves = 0;
+#endif
+// switch_profile_focus (Switch 2, 2026-12-15): 0 = the sampler takes every busy thread in turn; N = only the N
+// busiest guest threads ("...XThread...", the main one included), chosen again every second by HudStep.
+int g_focus_n = 0;
+std::atomic<bool> g_focus[kMaxThreads];
+
+// The performance counter's figures (switch_perf_hud.h): written by the profiler thread, read by the UI thread.
+Mutex g_hud_mutex = 0;
+RexSwitchPerfHudData g_hud{};
+bool g_hud_valid = false;
 // Exclusive core for the hottest guest thread (the game's main thread): -1 = off. See ApplyExclusiveCore.
 std::atomic<int> g_exclusive_core{-1};
 std::atomic<bool> g_light_core{false};
@@ -462,12 +484,18 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   u64 lim_used = 0, lim_cap = 0, proc_used = 0, proc_total = 0;
   LimitOfMapping(&lim_used, &lim_cap, &proc_used, &proc_total);
 
+  // Switch 2 (2026-12-14): six cores for the process (it said four).
+#if defined(__SWITCH2__)
+#define REX_PERF_CORES_TEXT "600%% = 6 cores"
+#else
+#define REX_PERF_CORES_TEXT "400%% = 4 cores"
+#endif
   double total_cpu = 0.0;
   for (size_t i : order) {
     total_cpu += g_slots[i].cpu;
   }
   std::fprintf(f,
-               "==== %.1f s | mode: %s | game %.1f fps | CPU total %.0f%% (400%% = 4 cores) | faults/s: "
+               "==== %.1f s | mode: %s | game %.1f fps | CPU total %.0f%% (" REX_PERF_CORES_TEXT ") | faults/s: "
                "emulated read %.0f, SDK handler %.0f, emulated retry %.0f, SEH %.0f, "
                "physical committed %.0f, views %.0f | guest %zu/%zu MB (backing/mapped) | "
                "mapping limit %llu/%llu MB, process %llu/%llu MB | "
@@ -563,7 +591,11 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     static TsSession ts_soc{}, ts_board{};
     if (!ts_started) {
       ts_started = true;
+#if REX_PLATFORM_SWITCH2
+      if (false) {  // Switch 2: no ts (Switch 1 temperature service; the report is off anyway)
+#else
       if (R_SUCCEEDED(tsInitialize())) {
+#endif
         has_ts = R_SUCCEEDED(tsOpenSession(&ts_soc, TsDeviceCode_LocationExternal)) &&
                  R_SUCCEEDED(tsOpenSession(&ts_board, TsDeviceCode_LocationInternal));
       }
@@ -622,6 +654,16 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                delta(48) / seconds, delta(49) / seconds, delta(50) / seconds, delta(51) / seconds,
                delta(52) / seconds, delta(53) / seconds, delta(54) / seconds, delta(55) / seconds,
                delta(56) / seconds);
+#if defined(__SWITCH2__)
+  {
+    // Switch 2 (2026-12-15): which guest threads slept in the interval (xobject.cpp).
+    static char sleeps[2048];
+    if (RexSwitchSleepReport(sleeps, int(sizeof(sleeps))) > 0)
+      std::fprintf(f, "     guest sleeps in the interval: %s\n", sleeps);
+  }
+  if (g_balance_moves)
+    std::fprintf(f, "     core balance: %u moves so far, the last %s\n", g_balance_moves, g_balance_last);
+#endif
   if (frames > 0) {
     std::fprintf(f,
                  "     per frame: %.0f draws | scissor %.1f screens | %.1f submits | "
@@ -662,7 +704,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
         auto it = std::upper_bound(v.begin(), v.end(), t, [](u64 x, const WindowHitch& w) { return x < w.start; });
         return it != v.begin() && t <= (it - 1)->end;
       };
-      std::fprintf(f, "\n== during the hitches: %u frames over 45 ms (%.0f ms in total) ==\n", nt, ms_total);
+      std::fprintf(f, "\n== during the hitches: %u long frames (%.0f ms in total) ==\n", nt, ms_total);
       for (size_t i : order) {
         std::vector<u64> pcs;
         std::vector<const Sample*> all;
@@ -685,25 +727,29 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
         std::fprintf(f, "-- thread \"%s\": %zu samples during the hitches, %.0f%% waiting in the kernel\n",
                      s.name[0] ? s.name : "?", all.size(), double(inside_svc) * 100.0 / double(all.size()));
         const auto h = Histogram(pcs);
-        for (size_t k = 0; k < h.size() && k < 25; ++k) {
+        for (size_t k = 0; k < h.size(); ++k) {  // all of them with their counts, to add up per function
           std::fprintf(f, "   %5.1f%%  pc ", double(h[k].n) * 100.0 / double(all.size()));
           PrintAddr(f, h[k].addr);
-          std::fputc('\n', f);
+          std::fprintf(f, " x%u\n", unsigned(h[k].n));
         }
         std::sort(all.begin(), all.end(), [](const Sample* a, const Sample* b) {
-          return std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
+          const bool wa = AfterSvc(a->pc), wb = AfterSvc(b->pc);
+          return wa != wb ? wa : std::memcmp(a->frames, b->frames, sizeof(a->frames)) < 0;
         });
         std::vector<std::pair<const Sample*, u32>> stack_groups;
         for (const Sample* m : all) {
-          if (stack_groups.empty() || std::memcmp(stack_groups.back().first->frames, m->frames, sizeof(m->frames)) != 0) {
+          if (stack_groups.empty() || AfterSvc(stack_groups.back().first->pc) != AfterSvc(m->pc) ||
+              std::memcmp(stack_groups.back().first->frames, m->frames, sizeof(m->frames)) != 0) {
             stack_groups.push_back({m, 1});
           } else {
             ++stack_groups.back().second;
           }
         }
         std::sort(stack_groups.begin(), stack_groups.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-        for (size_t k = 0; k < stack_groups.size() && k < 10; ++k) {
-          std::fprintf(f, "   %5.1f%%  stack", double(stack_groups[k].second) * 100.0 / double(all.size()));
+        for (size_t k = 0; k < stack_groups.size() && k < 60; ++k) {
+          // "wait": the thread was in the kernel (waiting); "stack": running.
+          std::fprintf(f, "   %5.1f%%  %s", double(stack_groups[k].second) * 100.0 / double(all.size()),
+                       AfterSvc(stack_groups[k].first->pc) ? "wait" : "stack");
           for (size_t j = 0; j < kFrames && stack_groups[k].first->frames[j]; ++j) {
             std::fputs(j == 0 ? " " : " <- ", f);
             PrintAddr(f, stack_groups[k].first->frames[j]);
@@ -856,6 +902,332 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
  * It is cheap: two counter reads and a few bytes in shared memory. Update also re-attaches the
  * block if it is missing, so the overlay can be opened at any time.
  */
+/*
+ * The performance counter (L3 + R3): CPU time of every known thread over the last second, from
+ * InfoType_ThreadTickCount, one svcGetInfo per thread. It runs whether the report is on or off.
+ */
+#if defined(__SWITCH2__)
+// Switch 2 port: every thread's stack into boot.txt (the sampler's pause, read, resume: nothing between pause and
+// resume that could take a lock). Called from the profiler thread only.
+void DumpAllStacks(const char* why) {
+  {
+    char head[96];
+    std::snprintf(head, sizeof(head), "stacks of every thread (%s):", why);
+    RexBootMark(head);
+  }
+        struct Stack {
+          u64 pc, lr, frames[kFrames];
+          int slot;
+          Result rc;
+        };
+        static Stack stacks[kMaxThreads];
+        size_t taken = 0;
+        const Handle self = threadGetCurHandle();
+        for (size_t i = 0; i < kMaxThreads; ++i) {
+          const u32 h = g_slots[i].handle.load();
+          if (!h || h == self) continue;
+          Stack& st = stacks[taken];
+          st = {};
+          st.slot = int(i);
+          if (R_FAILED(st.rc = svcSetThreadActivity(h, ThreadActivity_Paused))) {
+            ++taken;
+            continue;
+          }
+          ThreadContext ctx;
+          st.rc = svcGetThreadContext3(&ctx, h);
+          if (R_SUCCEEDED(st.rc)) {
+            st.pc = ctx.pc.x;
+            st.lr = ctx.lr;
+            MemoryInfo smi;
+            u32 spi = 0;
+            if (R_SUCCEEDED(svcQueryMemory(&smi, &spi, ctx.sp)) && (smi.perm & Perm_R)) {
+              const u64 lo = smi.addr, hi = smi.addr + smi.size;
+              u64 fp = ctx.fp;
+              for (size_t k = 0; k < kFrames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; ++k) {
+                st.frames[k] = reinterpret_cast<const u64*>(fp)[1];
+                const u64 next = reinterpret_cast<const u64*>(fp)[0];
+                if (next <= fp) break;
+                fp = next;
+              }
+            }
+          }
+          svcSetThreadActivity(h, ThreadActivity_Runnable);
+          ++taken;
+        }
+        auto off = [](u64 a) -> u64 { return a >= g_base && a < g_text_hi ? a - g_base : a; };
+        for (size_t t = 0; t < taken; ++t) {
+          const Stack& st = stacks[t];
+          char out[512];
+          int n = std::snprintf(out, sizeof(out), "stack of %s: ", g_slots[st.slot].name[0] ? g_slots[st.slot].name : "?");
+          if (R_FAILED(st.rc)) {
+            std::snprintf(out + n, sizeof(out) - size_t(n), "not read (0x%X)", unsigned(st.rc));
+          } else {
+            n += std::snprintf(out + n, sizeof(out) - size_t(n), "pc %llx lr %llx |", (unsigned long long)off(st.pc),
+                               (unsigned long long)off(st.lr));
+            for (size_t k = 0; k < kFrames && st.frames[k] && n > 0 && size_t(n) < sizeof(out); ++k) {
+              n += std::snprintf(out + n, sizeof(out) - size_t(n), " %llx", (unsigned long long)off(st.frames[k]));
+            }
+          }
+          RexBootMark(out);
+        }
+}
+
+// The tight watch: a thread spinning on core 5 (free at boot) follows the pointer MGR keeps at 0x83664BF0 (the
+// object whose critical section the main thread blocks on, sub_825550A8 -> sub_82589268): when it is set, the
+// section's words; then the moment they change, every thread's stack, within microseconds of the write.
+extern "C" const uint8_t* RexSwitchWatchedCs(uint32_t* guest);
+Thread g_tight_thread;
+
+void TightWatchMain(void*) {
+  const u64 freq = armGetSystemTickFreq();
+  const u64 start = armGetSystemTick();
+  const volatile uint8_t* cs = nullptr;
+  uint32_t guest = 0, first[7] = {};
+  unsigned changes = 0;
+  while (armGetSystemTick() - start < 30 * freq) {
+    if (!cs) {
+      uint32_t g = 0;
+      const uint8_t* h = RexSwitchWatchedCs(&g);
+      if (!h) {
+        __real_svcSleepThread(50000ULL);
+        continue;
+      }
+      cs = h;
+      guest = g;
+      for (int i = 0; i < 7; ++i) first[i] = reinterpret_cast<const volatile uint32_t*>(cs)[i];
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "tight watch: [83664BF0] = %08X, its critical section: %08X %08X %08X %08X lock %08X recursion "
+                    "%08X owner %08X",
+                    guest, first[0], first[1], first[2], first[3], first[4], first[5], first[6]);
+      RexBootMark(line);
+      continue;
+    }
+    const volatile uint32_t* w = reinterpret_cast<const volatile uint32_t*>(cs);
+    bool changed = false;
+    for (int i = 0; i < 4; ++i) changed |= w[i] != first[i];
+    // The lock word itself moves with every enter and leave; only report when it ends up unlike any free or held
+    // state the header would allow, i.e. the header changed.
+    if (changed) {
+      uint32_t now[7];
+      for (int i = 0; i < 7; ++i) now[i] = w[i];
+      if (changes == 0) DumpAllStacks("the moment the watched critical section's header changed");
+      char line[200];
+      std::snprintf(line, sizeof(line),
+                    "tight watch: header of %08X CHANGED to %08X %08X %08X %08X lock %08X recursion %08X owner %08X",
+                    guest, now[0], now[1], now[2], now[3], now[4], now[5], now[6]);
+      RexBootMark(line);
+      for (int i = 0; i < 7; ++i) first[i] = now[i];
+      if (++changes >= 4) return;
+    }
+  }
+  if (cs) {
+    const volatile uint32_t* w = reinterpret_cast<const volatile uint32_t*>(cs);
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "tight watch: 30 s; %08X now %08X %08X %08X %08X lock %08X recursion %08X owner %08X", guest, w[0],
+                  w[1], w[2], w[3], w[4], w[5], w[6]);
+    RexBootMark(line);
+  } else {
+    RexBootMark("tight watch: 30 s, [83664BF0] never set");
+  }
+}
+}  // namespace
+
+extern "C" void RexSwitchNoteCsInit(void* /*host*/, uint32_t /*guest*/) {}
+
+namespace {
+// MGR's main thread blocks on the critical section kept at 0x83664BF0, found zeroed after its initialisation. Every
+// profiler step (1 ms during the first seconds) looks at it: once initialised (first byte 1, an event header), the
+// moment its header turns to 0 every thread's stack is taken, with the writer likely still in the act.
+extern "C" const uint8_t* RexSwitchWatchedCs(uint32_t* guest);
+void StallWatch() {
+  static int state = 0;  // 0 not seen yet, 1 initialised, 2 reported
+  if (state == 2) return;
+  uint32_t guest = 0;
+  const volatile uint8_t* cs = RexSwitchWatchedCs(&guest);
+  if (!cs) return;
+  const uint32_t word0 = *reinterpret_cast<const volatile uint32_t*>(cs);
+  if (state == 0) {
+    if (word0 != 0) {
+      state = 1;
+      char line[160];
+      std::snprintf(line, sizeof(line), "watch: critical section %08X initialised (header word %08X, lock word %08X)",
+                    guest, word0, *reinterpret_cast<const volatile uint32_t*>(cs + 0x10));
+      RexBootMark(line);
+    }
+    return;
+  }
+  if (word0 == 0) {
+    state = 2;
+    char line[160];
+    std::snprintf(line, sizeof(line), "watch: critical section %08X WIPED (lock word %08X, owner %08X)", guest,
+                  *reinterpret_cast<const volatile uint32_t*>(cs + 0x10),
+                  *reinterpret_cast<const volatile uint32_t*>(cs + 0x18));
+    DumpAllStacks("the moment the critical section was wiped");
+    RexBootMark(line);
+  }
+}
+#endif
+
+#if defined(__SWITCH2__)
+extern "C" int RexSwitchWaitReport(char* out, int size);
+extern "C" int RexSwitchCritSecDump(char* out, int size);
+#endif
+#if defined(__SWITCH2__)
+/*
+ * Switch 2 (2026-12-15, guest_core_balance): the game's worker threads (mask 0x3C, cores 2-5) get their preferred core
+ * in turn at their start (SpreadPreferredCore), whatever their load. In MGR's Blade Mode the two busiest (30-45 % of a
+ * core each) both preferred core 4 for a whole session, and at the game threads' priority (0x3B) Horizon time-slices a
+ * core's threads in 10 ms slices. Every second this places the busy ones (5 % or more, smoothed) one by one, busiest
+ * first, on the least loaded core of 2-5, counting what the other threads already put there; a thread stays where it
+ * is unless another core is lighter by 15 points. Only the preferred core changes, the mask stays 0x3C. Called from
+ * the profiler thread; at most two moves a second.
+ */
+void BalanceGuestCores(const double* cpu_of) {
+  static double ema[kMaxThreads];
+  static u32 ema_handle[kMaxThreads];
+  double load[6] = {0, 0, 0, 0, 0, 0};
+  struct Item {
+    size_t i;
+    u32 h;
+    int pref;
+  };
+  Item items[kMaxThreads];
+  size_t n = 0;
+  for (size_t i = 0; i < kMaxThreads; ++i) {
+    const u32 h = g_slots[i].handle.load();
+    if (!h) continue;
+    if (ema_handle[i] != h) {
+      ema_handle[i] = h;
+      ema[i] = cpu_of[i];
+    } else {
+      ema[i] = 0.5 * ema[i] + 0.5 * cpu_of[i];
+    }
+    s32 pref = -1;
+    u64 mask = 0;
+    if (R_FAILED(svcGetThreadCoreMask(&pref, &mask, h))) continue;
+    if (mask == 0x3Cu && pref >= 2 && pref <= 5 && ema[i] >= 5.0) {
+      items[n++] = Item{i, h, pref};
+    } else if (pref >= 2 && pref <= 5) {
+      load[pref] += ema[i];
+    }
+  }
+  std::sort(items, items + n, [](const Item& a, const Item& b) { return ema[a.i] > ema[b.i]; });
+  int moves = 0;
+  for (size_t k = 0; k < n; ++k) {
+    const Item& it = items[k];
+    int best = it.pref;
+    for (int c = 2; c <= 5; ++c)
+      if (load[c] < load[best]) best = c;
+    if (best != it.pref && load[best] + 15.0 <= load[it.pref] && moves < 2 &&
+        R_SUCCEEDED(svcSetThreadCoreMask(it.h, best, 0x3Cu))) {
+      ++moves;
+      ++g_balance_moves;
+      std::snprintf(g_balance_last, sizeof(g_balance_last), "\"%s\" (%.0f %%) from core %d to core %d",
+                    g_slots[it.i].name, ema[it.i], it.pref, best);
+      load[best] += ema[it.i];
+    } else {
+      load[it.pref] += ema[it.i];
+    }
+  }
+}
+#endif
+void HudStep(u64 elapsed_ticks, double fps, double fps_average, uint32_t res) {
+  RexSwitchPerfHudData d{};
+  d.fps = float(fps);
+  d.fps_average = float(fps_average);
+  d.width = res >> 16;
+  d.height = res & 0xFFFF;
+  int top[4] = {-1, -1, -1, -1};
+  double cpu_of[kMaxThreads];
+  for (size_t i = 0; i < kMaxThreads; ++i) {
+    Slot& s = g_slots[i];
+    cpu_of[i] = 0.0;
+    const u32 h = s.handle.load();
+    if (!h) {
+      s.hud_seen = 0;
+      continue;
+    }
+    u64 ticks = 0;
+    if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, UINT64_MAX))) continue;
+    ++d.threads;
+    if (s.hud_seen != h) {
+      s.hud_seen = h;
+      s.hud_last = ticks;
+      continue;
+    }
+    cpu_of[i] = elapsed_ticks ? double(ticks - s.hud_last) * 100.0 / double(elapsed_ticks) : 0.0;
+    s.hud_last = ticks;
+    d.cpu_total += float(cpu_of[i]);
+    for (int k = 0; k < 4; ++k) {
+      if (top[k] < 0 || cpu_of[i] > cpu_of[top[k]]) {
+        for (int m = 3; m > k; --m) top[m] = top[m - 1];
+        top[k] = int(i);
+        break;
+      }
+    }
+  }
+  if (g_focus_n > 0) {
+    int pick[8];
+    int picked = 0;
+    for (size_t i = 0; i < kMaxThreads; ++i) {
+      if (!g_slots[i].handle.load() || !std::strstr(g_slots[i].name, "XThread")) continue;  // the main one too (2026-12-16)
+      int k = picked < g_focus_n ? picked++ : g_focus_n;
+      if (k == g_focus_n && cpu_of[i] <= cpu_of[pick[g_focus_n - 1]]) continue;
+      if (k == g_focus_n) k = g_focus_n - 1;
+      while (k > 0 && cpu_of[pick[k - 1]] < cpu_of[i]) {
+        pick[k] = pick[k - 1];
+        --k;
+      }
+      pick[k] = int(i);
+    }
+    for (size_t i = 0; i < kMaxThreads; ++i) g_focus[i].store(false, std::memory_order_relaxed);
+    for (int k = 0; k < picked; ++k) g_focus[pick[k]].store(true, std::memory_order_relaxed);
+  }
+  for (int k = 0; k < 4 && top[k] >= 0; ++k) {
+    const Slot& s = g_slots[top[k]];
+    std::snprintf(d.top_name[k], sizeof(d.top_name[k]), "%s", s.name[0] ? s.name : "?");
+    d.top_cpu[k] = float(cpu_of[top[k]]);
+    d.top_count = k + 1;
+  }
+  mutexLock(&g_hud_mutex);
+  g_hud = d;
+  g_hud_valid = true;
+  mutexUnlock(&g_hud_mutex);
+#if defined(__SWITCH2__)
+  static const bool balance = RexGuestCoreBalanceEnabled() != 0;
+  if (balance) BalanceGuestCores(cpu_of);
+#endif
+#if defined(__SWITCH2__)
+  // Switch 2 port: the stall report. For the first 90 seconds, every second tick, one boot.txt line with the presents
+  // so far and the busiest threads, so a black screen says whether the game spins (a thread near 100%) or waits
+  // (everything near 0). The game's console has no debugger under kaiHEN.
+  static unsigned stall_ticks = 0;
+  if (++stall_ticks <= 90 && (stall_ticks & 1) == 0) {
+    char line[256];
+    int n = std::snprintf(line, sizeof(line), "stall report: %u game swaps, %llu presents, %u draws, CPU %.0f%% of 600, %u threads:",
+                          unsigned(g_counters[63].load(std::memory_order_relaxed)),
+                          (unsigned long long)g_counters[0].load(std::memory_order_relaxed),
+                          unsigned(g_counters[5].load(std::memory_order_relaxed)), double(d.cpu_total), d.threads);
+    for (uint32_t k = 0; k < d.top_count && n > 0 && size_t(n) < sizeof(line); ++k) {
+      n += std::snprintf(line + n, sizeof(line) - size_t(n), " %s %.0f%%", d.top_name[k], double(d.top_cpu[k]));
+    }
+    RexBootMark(line);
+    // The guest threads blocked for more than a second (xobject.cpp), while nothing is presented yet.
+    if (g_counters[0].load(std::memory_order_relaxed) == 0) {
+      static char waits[3072];
+      if (RexSwitchWaitReport(waits, int(sizeof(waits))) > 0) RexBootMark(waits);
+      if (RexSwitchCritSecDump(waits, int(sizeof(waits))) > 0) RexBootMark(waits);
+      // Once, at 8 s: every thread's stack (the sampler's pause, read, resume: nothing between pause and resume
+      // that could take a lock). A thread blocked in host code (a lock, the renderer, a file) waits on no guest
+      // object; its pc, lr and frame chain say where. image+offsets, for addr2line on the ELF.
+      if (stall_ticks == 4) DumpAllStacks("at 8 s");
+    }
+  }
+#endif
+}
+
 struct TicOverlay {
   u64 tic = 0;
   u64 presented = 0;
@@ -894,6 +1266,7 @@ struct TicOverlay {
     const uint32_t res = g_resolution.load(std::memory_order_relaxed);
     rex::ui::switch_saltynx::Update(fps, how_many ? sum / double(how_many) : fps, res >> 16, res & 0xFFFF,
                                         presented_now);
+    HudStep(now - tic, fps, how_many ? sum / double(how_many) : fps, res);
     // Reverse-NX is also told that the game keeps asking for the mode (its overlay requires it to show
     // the controls) and, if the system rules, the real mode is mirrored.
     // And if requested, the clock sysmodule is asked for its docked clocks.
@@ -1000,6 +1373,12 @@ void ProfilerMain(void*) {
   // overlay's FPS and resolution keep going.
   const bool report = rex::cvar::GetFlagByName("switch_profile_report") != "false";
   if (!report) sample_stacks = false;
+#if defined(__SWITCH2__)
+  {
+    const std::string v = rex::cvar::GetFlagByName("switch_profile_focus");
+    g_focus_n = std::clamp(std::atoi(v.c_str()), 0, 8);
+  }
+#endif
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
@@ -1039,6 +1418,7 @@ void ProfilerMain(void*) {
       if (!h || !s.busy) {
         continue;
       }
+      if (g_focus_n > 0 && !g_focus[idx].load(std::memory_order_relaxed)) continue;
       if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
         break;
       }
@@ -1092,6 +1472,7 @@ void ProfilerMain(void*) {
 
 /* Priority 102: after switch_crash_hooks.c, before the SDK. */
 __attribute__((constructor(102))) void StartProfiler() {
+  REX_BOOT_MARK("profiler (constructor 102)");
   g_base = reinterpret_cast<u64>(&_start);
   MemoryInfo mi;
   u32 page_info = 0;
@@ -1103,6 +1484,11 @@ __attribute__((constructor(102))) void StartProfiler() {
   std::strncpy(g_slots[0].name, "main (UI)", sizeof(g_slots[0].name) - 1);
   // 0x2A: above everything in the game (audio runs at 0x2B), so the samples
   // are taken on time. It sleeps almost all the time.
+#if defined(__SWITCH2__)
+  // The tight watch (TightWatchMain, StallWatch) found the null critical section of 2026-12-14; kept, not started.
+  (void)&TightWatchMain;
+  (void)&StallWatch;
+#endif
   if (R_SUCCEEDED(__real_threadCreate(&g_thread, ProfilerMain, nullptr, nullptr, 0x10000, 0x2A,
                                       -2))) {
     threadStart(&g_thread);
@@ -1237,6 +1623,14 @@ void RexSwitchPerfExclusiveCore(int core) {
   g_exclusive_core.store(core % 10, std::memory_order_relaxed);
 }
 
+bool RexSwitchPerfHudRead(RexSwitchPerfHudData* out) {
+  mutexLock(&g_hud_mutex);
+  const bool valid = g_hud_valid;
+  if (valid) *out = g_hud;
+  mutexUnlock(&g_hud_mutex);
+  return valid;
+}
+
 void RexSwitchPerfResolution(unsigned w, unsigned h) {
   g_resolution.store(((w & 0xFFFF) << 16) | (h & 0xFFFF), std::memory_order_relaxed);
 }
@@ -1251,6 +1645,12 @@ void RexSwitchPerfCount(unsigned id) {
     g_counters[id].fetch_add(1, std::memory_order_relaxed);
   }
   if (id == 0) {
+#if defined(__SWITCH2__)
+    static std::atomic<unsigned> boot_presents{0};
+    const unsigned n = boot_presents.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) RexBootMark("first frame presented");
+    if (n == 600) RexBootMark("600 frames presented");
+#endif
     // Counter 0 is presents. The console overlay clears the "alive" mark and the resolution mark and
     // only waits 100 ms, so it has to be answered on every frame, not once per second. It is writing a
     // few bytes to shared memory.
@@ -1304,5 +1704,9 @@ void RexSwitchPerfSetThreadName(u32 handle, const char* name) {
     }
   }
 }
+
+// Switch 2 (2026-12-15): a host thread names itself for the counter and the report (the render thread and the record
+// worker showed as "?").
+void RexSwitchPerfNameCurrentThread(const char* name) { RexSwitchPerfSetThreadName(threadGetCurHandle(), name); }
 
 }  // extern "C"

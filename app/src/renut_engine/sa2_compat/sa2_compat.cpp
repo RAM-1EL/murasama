@@ -16,12 +16,20 @@ extern "C" uint64_t RexStoreCardsHostBytes(int) { return 0; }
 
 // Keys of banjo-nx's own native renderer (its src/me) that Renut's tuning reads too: defined here with banjo-nx's
 // defaults and descriptions.
-REXCVAR_DEFINE_INT32(banjo_background_compile_core, 2, "Banjo",
+#if defined(__SWITCH2__)
+// Switch 2 (six cores): the background compiles on core 5, the last of the guest threads' cores 2-5.
+#define MGR_BACKGROUND_COMPILE_CORE 5
+#define MGR_LAST_CORE 5
+#else
+#define MGR_BACKGROUND_COMPILE_CORE 2
+#define MGR_LAST_CORE 2
+#endif
+REXCVAR_DEFINE_INT32(banjo_background_compile_core, MGR_BACKGROUND_COMPILE_CORE, "Banjo",
                      "Native renderer: the background compile threads (pipeline prewarm, banjo_gpu_bool_spec's "
                      "background compiles, the shader statistics copies, the shader preload) are pinned to this core, "
                      "so together they never take more than one core from the game (their priority cannot go below "
                      "the game threads' 0x3B on the console). -1 = not pinned (any core, as before)")
-    .range(-1, 2)
+    .range(-1, MGR_LAST_CORE)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(banjo_gpu_robustness_off, true, "Banjo",
@@ -80,7 +88,7 @@ REXCVAR_DEFINE_INT32(banjo_ring_core, 1, "Banjo",
                      "Native renderer: the ring thread is pinned to this core (its affinity mask reduced to it). -1 = "
                      "the process's whole mask, as before. In-run A/B target 41 switches between the pin and the "
                      "whole mask")
-    .range(-1, 2)
+    .range(-1, MGR_LAST_CORE)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(masseffect_native_nvk_cbufs, true, "MASSEFFECT",

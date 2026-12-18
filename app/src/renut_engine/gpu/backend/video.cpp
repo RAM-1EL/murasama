@@ -3,6 +3,7 @@
  * @brief   Device creation, bindless tables, resource retirement and command
  *          list management for the native renderer.
  */
+#include <rex/ui/switch_boot_mark.h>
 #include "renut_engine/gpu/backend/video.h"
 
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <deque>
 #include <condition_variable>
 #include <cstring>
+#include <utility>
 #include <filesystem>
 #include <system_error>
 #include <vector>
@@ -97,7 +99,13 @@ VideoState &StateSlow() {
 
 namespace {
 
+#if defined(__SWITCH2__)
+// mgr-nx Switch 2 port: OunceVK lists B8G8R8A8 at best but makes no swapchain in it; R8G8B8A8 works (Trishula's
+// presenter found the same).
+constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+#else
 constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+#endif
 
 bool BuildUtilityLayout(VideoState &s) {
   plume::RenderDescriptorSetBuilder textures;
@@ -425,6 +433,12 @@ bool BuildSwapChainTargets(VideoState &s) {
   s.swap_framebuffers.clear();
   s.present_semaphores.clear();
   const uint32_t count = s.swap_chain->getTextureCount();
+  // Switch 2 (2026-12-16): an intermittent crash at the start happens after the swapchain's creation (3 logs): the
+  // boot marks from here to the prebuild thread tell the step.
+  static bool marked = false;  // the first time only, not at a resize
+  const bool mark = !std::exchange(marked, true);
+  if (mark)
+    REX_BOOT_MARK("renderer: swapchain targets: images known");
   for (uint32_t i = 0; i < count; ++i) {
     const plume::RenderTexture *texture = s.swap_chain->getTexture(i);
     plume::RenderFramebufferDesc desc(&texture, 1);
@@ -763,7 +777,11 @@ void WaitSlotLocked(VideoState &s, uint32_t slot) {
   NoteGpuDoneSeenLocked(slot, false);  // banjo-nx (2026-10-20): done already (seen now)
   {
     render_thread::WaitScope wait;
+    const auto t0 = std::chrono::steady_clock::now();
     s.queue->waitForCommandFence(s.fences[slot].get());
+    render_thread::NoteSyncWait(render_thread::SyncWait::GpuSlot,
+                                uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now() - t0).count()));
   }
   NoteGpuDoneSeenLocked(slot, true);
   s.submitted[slot] = false;
@@ -804,7 +822,11 @@ void SubmitAndWaitLocked(VideoState &s) {
   s.queue->executeCommandLists(lists, count, nullptr, 0, nullptr, 0, s.fences[cur].get());
   {
     render_thread::WaitScope wait;
+    const auto t0 = std::chrono::steady_clock::now();
     s.queue->waitForCommandFence(s.fences[cur].get());
+    render_thread::NoteSyncWait(render_thread::SyncWait::GpuSubmitWait,
+                                uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now() - t0).count()));
   }
   s.submitted[cur] = false;
   // The slot's upload ring and retired objects stay: the rest of the frame
@@ -824,7 +846,9 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   if (s.list_open) {
     FinishRecordingLocked(s);
     EndListTiming(s, true);
+    render_thread::StageMark("overlays and scan-out recorded");
     banjo::renut_gpu::record::Drain();  // banjo-nx (banjo_renut_record_worker)
+    render_thread::StageMark("record worker wait");
     plume::RenderCommandList *current = SlotList(s, cur);
     current->end();
     s.list_open = false;
@@ -839,6 +863,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     s.queue->executeCommandLists(lists, count, wait ? waits : nullptr, wait ? 1 : 0,
                                  signal ? signals : nullptr, signal ? 1 : 0,
                                  s.fences[cur].get());
+    render_thread::StageMark("list end, uploads and queue submit");
     s.submitted[cur] = true;
     // banjo-nx (2026-10-20, input latency): the guest Swap this frame ends, for the probe's "input -> GPU done".
     g_slot_swap[cur] = g_presenting_swap;
@@ -853,6 +878,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
   // Record into the other slot next; the GPU keeps working on this one.
   s.frame = (cur + 1) % kFramesInFlight;
   WaitSlotLocked(s, s.frame);
+  render_thread::StageMark("GPU wait (slot)");
 #if defined(PLUME_DEKO3D)
   g_trim.kick_submits[s.frame] = 0;  // banjo-nx (2026-10-20, banjo_deko3d_latency_trim): the slot's new frame
   g_trim.last_kick[s.frame] = {};
@@ -900,7 +926,9 @@ bool Video::CreateHostDevice() {
     RGPU_ERROR("{} render interface creation failed", BackendName(ActiveBackend()));
     return false;
   }
+  REX_BOOT_MARK("renderer: Vulkan instance ready; device");
   s.device = s.render_interface->createDevice();
+  REX_BOOT_MARK("renderer: device created");
   if (!s.device) {
     RGPU_ERROR("{} device creation failed", BackendName(ActiveBackend()));
     return false;
@@ -911,6 +939,7 @@ bool Video::CreateHostDevice() {
   RGPU_INFO("Renderer: {}", s.backend_description);
 
   s.queue = s.device->createCommandQueue(plume::RenderCommandListType::DIRECT);
+  REX_BOOT_MARK("renderer: queue created; command lists, upload rings");
   if (!s.queue) {
     RGPU_ERROR("Command queue creation failed");
     return false;
@@ -938,10 +967,13 @@ bool Video::CreateHostDevice() {
   const uint32_t images = double_buffer ? 2u : kFramesInFlight + 1;
   plume::RenderSwapChainDesc swap_desc(render_window, kSwapChainFormat, images, false, kFramesInFlight);
   RGPU_INFO("Swapchain: {} images{}", images, double_buffer ? " (sa2_renut_double_buffer)" : "");
+  REX_BOOT_MARK("renderer: swapchain object");
   s.swap_chain = s.queue->createSwapChain(swap_desc);
+  REX_BOOT_MARK("renderer: swapchain object created; vkCreateSwapchainKHR (resize)");
   // plume's Vulkan swapchain is created lazily by resize().
   if (s.swap_chain && IsVulkan())
     s.swap_chain->resize();
+  REX_BOOT_MARK("renderer: swapchain created; its targets");
   if (!s.swap_chain) {
     RGPU_ERROR("Swapchain creation failed");
     return false;
@@ -957,17 +989,25 @@ bool Video::CreateHostDevice() {
     RGPU_INFO("Swapchain: the window has no size yet (minimized); presenting starts when it has one");
   }
 
-  if (!BuildUtilityLayout(s) || !BuildSamplers(s) || !BuildNullTexture(s) ||
-      !BuildPresentPipeline(s) || !BuildDepthResolvePipelines(s) || !BuildDrawLayout(s)) {
+  REX_BOOT_MARK("renderer: swapchain targets ready; layouts, samplers, null textures, present pipelines");
+  if (!BuildUtilityLayout(s) || !BuildSamplers(s) || !BuildNullTexture(s))
     return false;
-  }
+  REX_BOOT_MARK("renderer: null textures ready; present pipeline");
+  if (!BuildPresentPipeline(s))
+    return false;
+  REX_BOOT_MARK("renderer: present pipeline ready; depth resolve pipelines, draw layout");
+  if (!BuildDepthResolvePipelines(s) || !BuildDrawLayout(s))
+    return false;
+  REX_BOOT_MARK("renderer: draw layout ready; rectangle, stream and readback pipelines");
   BuildRectangleListShader(s);
   BuildStreamConvertPipeline(s);
   BuildTargetReadbackPipeline(s);
   // Optional: without it, scaled resolve destinations keep one level.
   s.texture_mip_ps =
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(texture_mip_ps), "texture_mip_ps");
+  REX_BOOT_MARK("renderer: host pipelines built; pipeline prebuild thread");
   StartPipelinePrebuild();
+  REX_BOOT_MARK("renderer: device ready");
 
   s.host_ready = true;
   return true;

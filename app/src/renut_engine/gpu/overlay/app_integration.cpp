@@ -1,6 +1,7 @@
 /**
  * @file    gpu/overlay/app_integration.cpp
  */
+#include <rex/ui/switch_boot_mark.h>
 #include "renut_engine/gpu/overlay/app_integration.h"
 
 #include <atomic>
@@ -94,6 +95,7 @@ std::unique_ptr<rex::ui::ImmediateDrawer> CreateOverlayDrawer() {
 
 bool StartRenderer(rex::ui::WindowedAppContext &app_context,
                    std::function<rex::ui::ImGuiDrawer *()> imgui_drawer) {
+  REX_BOOT_MARK("renderer: start (Vulkan instance)");
   if (!Video::CreateHostDevice()) {
     RGPU_ERROR("Renderer initialisation failed");
     return false;
@@ -116,12 +118,14 @@ bool StartRenderer(rex::ui::WindowedAppContext &app_context,
     OverlayDrawer::DrawLatestLocked(cmd, framebuffer, width, height);
   });
 
+  REX_BOOT_MARK("renderer: overlay pump");
   g_pump.Start(app_context, std::move(imgui_drawer));
+  REX_BOOT_MARK("renderer: started");
   return true;
 }
 
 bool PrewarmShaders(const std::function<void(uint32_t, uint32_t, uint32_t, uint32_t)> &progress) {
-#if defined(__SWITCH__)  // banjo_renut_deko3d.cpp: the Switch build only
+#if defined(__SWITCH__) && !defined(__SWITCH2__)  // banjo_renut_deko3d.cpp: the Switch 1 (deko3d) build only
   return banjo::renut_gpu::deko3d::PrewarmGameShaders(
       Video::Device(), [&progress](const banjo::renut_gpu::deko3d::PrewarmProgress &p) {
         progress(p.done, p.total, p.compiled, p.failed);

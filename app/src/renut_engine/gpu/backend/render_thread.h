@@ -60,13 +60,29 @@ bool WaitForFenceProgress(std::chrono::milliseconds timeout);
 // A guest frame: 'work' (the Swap) is queued; then the game thread waits while
 // more than kMaxFramesAhead frames are queued but not yet done. Returns the
 // number of frames the render thread has finished.
-constexpr uint64_t kMaxFramesAhead = 1;
+constexpr uint64_t kMaxFramesAhead = 1;  // the default of renut_frames_ahead (Switch 2, 2026-12-14)
 uint64_t QueueFrame(std::function<void()> work);
+// Switch 2 (2026-12-14): where the game and render threads wait, for the 10 s report. Any thread.
+enum class SyncWait : uint32_t { FrameQueue, GuestFence, GpuSlot, GpuSubmitWait, Count };
+void NoteSyncWait(SyncWait kind, uint64_t ns);
+std::string SyncReport();  // and resets the counts
+// Switch 2 (2026-12-14): the hitch log. What happened during a game frame longer than 50 ms, as differences of running
+// totals between two Swaps. Any thread.
+enum class HitchEvent : uint32_t { PipelineRender, PipelineOther, TextureUpload, Count };
+void NoteHitch(HitchEvent kind, uint64_t ns);
+void OnGameSwapForHitches(double frame_ms);  // the game thread, at each Swap
+bool OnRenderThread();
 // banjo-nx (2026-10-19, banjo_late_input): the late input delay (rex::latency's frame read delay), and its line for the
 // 10 s report.
 void InstallLateInput();
 std::string LateInputReport();
 uint64_t FramesDone();
+
+// Switch 2 (2026-12-16, mgr_slow_frame_ms): the render thread's stages at a frame's end, for a line about each late
+// frame ([slow frame]). StageStart at the first one, StageMark after each, StageEnd at the last; the render thread only.
+void StageStart();
+void StageMark(const char *name);
+void StageEnd(uint64_t swap);
 
 // Waits until everything queued so far has run.
 void Drain();

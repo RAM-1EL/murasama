@@ -39,6 +39,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 // Horizon has no sys/syscall.h. The shim provides affinity, priority, cpu_set_t
 // and the thread id. See core/threading_switch.h.
 #include "threading_switch.h"
+#include <switch/arm/counter.h>  // armGetSystemTick (guest_wait_spin_us); all of switch.h has its own Thread and Event
 // The pool of thread stacks (switch_reaper below) allocates the blocks the way
 // libnx would (memalign) and sizes them the way libnx carves them (struct _reent).
 #include <malloc.h>
@@ -96,6 +97,17 @@ REXCVAR_DEFINE_INT32(thread_alertable_slice_ms, 8, "Threading",
 REXCVAR_DEFINE_INT32(thread_multiwait_safety_ms, 20, "Threading",
                      "With thread_wait_blocking: a parked WaitMultiple re-polls its handles at least this "
                      "often even if nobody poked it (safety net against a state change that did not notify)");
+
+REXCVAR_DEFINE_INT32(guest_wait_spin_us, 0, "Threading",
+                     "Switch: a game thread about to sleep on an event or a semaphore (no timeout) watches it this many "
+                     "microseconds first (0 = sleeps at once)")
+    .range(0, 500)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(guest_wait_spin_ab_s, 0, "Threading",
+                     "With guest_wait_spin_us: on and off in turn, this many seconds each, with the game's frame times "
+                     "and the threads' wake-up delays of each half in [wait spin A/B] log lines")
+    .range(0, 60)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::thread {
 
@@ -313,6 +325,20 @@ struct WakePoint {
   }
 };
 
+// Switch 2 (2026-12-16, guest_wait_spin_us). The game splits a frame's work into jobs: a thread releases its workers'
+// semaphores, does its own share and waits for theirs, many times a frame. A worker asleep in the kernel has to be
+// woken each time; one that watches the semaphore for a few microseconds before it sleeps starts at once. Only the
+// game's threads and only their waits without a timeout. RexGuestWaitSpinFrame turns it on at the game's Swaps.
+#if defined(__SWITCH__)
+struct WaitSpinStats {
+  std::atomic<uint64_t> wakes{0}, wake_ticks{0}, spins{0}, spin_hits{0}, spin_ticks{0};
+};
+WaitSpinStats g_wait_stats[2];  // spin off, on
+std::atomic<uint32_t> g_wait_spin_us{0};
+std::atomic<bool> g_wait_spin_stats{false};
+thread_local bool t_wait_spin_thread = false;
+#endif
+
 class PosixConditionBase {
  public:
   PosixConditionBase() {
@@ -376,6 +402,8 @@ class PosixConditionBase {
       return this->signaled() || (interrupt && interrupt->load(std::memory_order_acquire));
     };
 #if defined(__SWITCH__)
+    const bool guest_wait = t_wait_spin_thread && timeout == std::chrono::milliseconds::max() && !interrupt;
+    if (guest_wait) SpinForSignal();
     // The timeout includes acquiring the internal lock. lock() ignored it, and a
     // zero-timeout query could block behind another thread indefinitely.
     const auto deadline = timeout == std::chrono::milliseconds::max()
@@ -417,6 +445,13 @@ class PosixConditionBase {
       if (timeout == std::chrono::milliseconds::max()) {
         cond_.wait(lock, predicate);
         executed = true;  // Did not time out;
+#if defined(__SWITCH__)
+        if (guest_wait && signal_tick_ && g_wait_spin_stats.load(std::memory_order_relaxed)) {
+          WaitSpinStats& st = g_wait_stats[g_wait_spin_us.load(std::memory_order_relaxed) ? 1 : 0];
+          st.wakes.fetch_add(1, std::memory_order_relaxed);
+          st.wake_ticks.fetch_add(armGetSystemTick() - signal_tick_, std::memory_order_relaxed);
+        }
+#endif
       } else {
 #if defined(__SWITCH__)
         // Do not start another full timeout after acquiring the lock.
@@ -437,6 +472,29 @@ class PosixConditionBase {
       return WaitResult::kTimeout;
     }
   }
+
+#if defined(__SWITCH__)
+  void SpinForSignal() {
+    const uint32_t us = g_wait_spin_us.load(std::memory_order_relaxed);
+    if (!us || maybe_signaled()) return;
+    const uint64_t start = armGetSystemTick();
+    const uint64_t limit = uint64_t(us) * armGetSystemTickFreq() / 1000000u;
+    bool hit = false;
+    uint64_t spent = 0;
+    while (!hit && spent < limit) {
+      for (int i = 0; i < 32 && !hit; ++i) {
+        asm volatile("yield" ::: "memory");
+        hit = maybe_signaled();
+      }
+      spent = armGetSystemTick() - start;
+    }
+    if (g_wait_spin_stats.load(std::memory_order_relaxed)) {
+      g_wait_stats[1].spins.fetch_add(1, std::memory_order_relaxed);
+      g_wait_stats[1].spin_hits.fetch_add(hit, std::memory_order_relaxed);
+      g_wait_stats[1].spin_ticks.fetch_add(spent, std::memory_order_relaxed);
+    }
+  }
+#endif
 
   // `wake` (optional): wake point registered by the caller (and, for alertable calls, with its thread). With
   // it the call parks instead of sleeping 1 ms between polls: it re-polls when a registered handle is
@@ -621,6 +679,16 @@ class PosixConditionBase {
  protected:
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
+  // guest_wait_spin_us: signaled() read without the lock, a hint only (Wait() asks again under it). The kinds that do
+  // not answer are not spun on.
+  virtual bool maybe_signaled() const { return true; }
+  // Under mutex_: when the state change that wakes 'waiters' blocked threads was made (the wake-up delay's start).
+  void NoteSignal([[maybe_unused]] uint32_t waiters) {
+#if defined(__SWITCH__)
+    if (waiters && g_wait_spin_stats.load(std::memory_order_relaxed)) signal_tick_ = armGetSystemTick();
+#endif
+  }
+  uint64_t signal_tick_ = 0;  // guarded by mutex_
   // thread_signal_skip_idle: the notify of a state change, given the waiter count read under mutex_ together with
   // that change. Without a waiter there is nothing to wake and the syscall is skipped (counted for the profiler).
   void WakeWaiters(uint32_t waiters) {
@@ -661,6 +729,7 @@ class PosixCondition<Event> : public PosixConditionBase {
       auto lock = std::unique_lock<std::mutex>(mutex_);
       signal_ = true;
       waiters = cond_waiters_;
+      NoteSignal(waiters);
     }
     // Notified after the lock is released: a woken waiter (on Horizon the XMA decoder runs above the guest
     // threads) would otherwise run straight into the mutex its signaller still holds and go back to sleep.
@@ -676,6 +745,7 @@ class PosixCondition<Event> : public PosixConditionBase {
 
  private:
   inline bool signaled() const override { return signal_; }
+  bool maybe_signaled() const override { return __atomic_load_n(&signal_, __ATOMIC_ACQUIRE); }
   inline void post_execution() override {
     if (!manual_reset_) {
       signal_ = false;
@@ -703,6 +773,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
     }
     count_ += release_count;
     const uint32_t waiters = cond_waiters_;
+    NoteSignal(waiters);
     lock.unlock();
     WakeWaiters(waiters);
     NotifyMulti();
@@ -711,6 +782,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
 
  private:
   inline bool signaled() const override { return count_ > 0; }
+  bool maybe_signaled() const override { return __atomic_load_n(&count_, __ATOMIC_ACQUIRE) > 0; }
   inline void post_execution() override {
     count_--;
     // Called by the waiter under mutex_ (it has left the count already): other waiters re-check the count.
@@ -2283,3 +2355,78 @@ static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
 }
 
 }  // namespace rex::thread
+
+#if defined(__SWITCH__)
+// The calling thread is one of the game's (xthread.cpp).
+extern "C" void RexGuestWaitSpinThread(int on) { rex::thread::t_wait_spin_thread = on != 0; }
+
+// At each of the game's Swaps, its thread: the frame's time from Swap to Swap.
+extern "C" void RexGuestWaitSpinFrame(double frame_ms) {
+  using namespace rex::thread;
+  static const uint32_t us = uint32_t(REXCVAR_GET(guest_wait_spin_us));
+  static const uint32_t ab_s = uint32_t(REXCVAR_GET(guest_wait_spin_ab_s));
+  if (!us) return;
+  if (!ab_s) {
+    g_wait_spin_us.store(us, std::memory_order_relaxed);
+    return;
+  }
+  struct Half {
+    uint64_t frames = 0, over20 = 0, over25 = 0;
+    double ms = 0.0, max = 0.0;
+    void Add(const Half& o) {
+      frames += o.frames; over20 += o.over20; over25 += o.over25; ms += o.ms;
+      max = std::max(max, o.max);
+    }
+  };
+  static Half now[2], all[2];
+  static uint64_t flipped = 0, reported = 0;
+  static int half = 0, skip = 0;
+  const uint64_t freq = armGetSystemTickFreq(), t = armGetSystemTick();
+  if (!flipped) {
+    flipped = reported = t;
+    g_wait_spin_stats.store(true, std::memory_order_relaxed);
+  }
+  // Not the two frames around a change, nor loadings.
+  if (skip) {
+    --skip;
+  } else if (frame_ms < 100.0) {
+    Half& h = now[half];
+    ++h.frames;
+    h.ms += frame_ms;
+    h.max = std::max(h.max, frame_ms);
+    h.over20 += frame_ms >= 20.0;
+    h.over25 += frame_ms >= 25.0;
+  }
+  if (t - flipped >= ab_s * freq) {
+    flipped = t;
+    half ^= 1;
+    skip = 2;
+    g_wait_spin_us.store(half ? us : 0, std::memory_order_relaxed);
+  }
+  if (t - reported < 12 * freq) return;
+  reported = t;
+  const auto line = [&](const char* what, const Half* h) {
+    const auto avg = [](const Half& x) { return x.frames ? x.ms / double(x.frames) : 0.0; };
+    REXLOG_INFO("[wait spin A/B] {}: off {} frames, {:.2f} ms (most {:.1f}), {} over 20 ms, {} over 25; on ({} us) {} "
+                "frames, {:.2f} ms (most {:.1f}), {} over 20 ms, {} over 25",
+                what, h[0].frames, avg(h[0]), h[0].max, h[0].over20, h[0].over25, us, h[1].frames, avg(h[1]), h[1].max,
+                h[1].over20, h[1].over25);
+  };
+  line("12 s", now);
+  for (int i = 0; i < 2; ++i) {
+    // The session's total keeps the play only: a menu or a cutscene's frames say nothing of the jobs.
+    if (now[0].frames && now[1].frames && now[0].ms / double(now[0].frames) > 7.0) all[i].Add(now[i]);
+  }
+  line("total in play", all);
+  for (int i = 0; i < 2; ++i) {
+    WaitSpinStats& s = g_wait_stats[i];
+    const double w = double(s.wakes.exchange(0)), wt = double(s.wake_ticks.exchange(0)) * 1e6 / double(freq);
+    const double n = double(s.spins.exchange(0)), hit = double(s.spin_hits.exchange(0));
+    const double st = double(s.spin_ticks.exchange(0)) * 1e6 / double(freq);
+    REXLOG_INFO("[wait spin A/B] {}: {:.0f} sleeps woken, {:.1f} us from the signal to running; {:.0f} spins, {:.0f} % "
+                "answered, {:.1f} us each",
+                i ? "on" : "off", w, w ? wt / w : 0.0, n, n ? 100.0 * hit / n : 0.0, n ? st / n : 0.0);
+    now[i] = Half{};
+  }
+}
+#endif

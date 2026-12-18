@@ -11,7 +11,8 @@
 
 namespace rex::ui::switch_saltynx {
 
-#if REX_PLATFORM_SWITCH
+// Switch 2 (kaiHEN): no SaltyNX, Reverse-NX or sys-clk, and no clock overrides: the no-op versions.
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 
 // Connects to SaltySD, reserves the block and locates the Reverse-NX one. Without SaltyNX it does
 // nothing. It can be called as many times as needed. Until there is a valid block it keeps trying,

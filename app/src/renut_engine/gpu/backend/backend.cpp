@@ -1,6 +1,8 @@
 /**
  * @file    gpu/backend/backend.cpp
  */
+#include "renut_engine/gpu/backend/render_thread.h"  // Switch 2: the hitch log
+#include <chrono>
 #include "renut_engine/gpu/backend/backend.h"
 
 #include <algorithm>
@@ -188,6 +190,20 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipeli
                                                        const VkGraphicsPipelineCreateInfo *infos,
                                                        const VkAllocationCallbacks *allocator,
                                                        VkPipeline *pipelines) {
+  // Switch 2 (2026-12-14): every pipeline build, timed, for the hitch log (which thread waited for it).
+  const auto t0 = std::chrono::steady_clock::now();
+  struct Timed {
+    std::chrono::steady_clock::time_point t0;
+    uint32_t count;
+    ~Timed() {
+      const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - t0).count());
+      const auto kind = render_thread::OnRenderThread() ? render_thread::HitchEvent::PipelineRender
+                                                         : render_thread::HitchEvent::PipelineOther;
+      for (uint32_t i = 0; i < count; ++i)
+        render_thread::NoteHitch(kind, i == 0 ? ns : 0);
+    }
+  } timed{t0, count};
   if (!std::any_of(infos, infos + count,
                    [](const VkGraphicsPipelineCreateInfo &info) { return ReadsBlendConstant(info); })) {
     return g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);

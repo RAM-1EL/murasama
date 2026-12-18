@@ -23,9 +23,11 @@
 inline bool RexSwitchUnpinCurrentThread(int preferred) {
   u64 allowed = 0;
   if (R_FAILED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) return false;
-  allowed &= 0x7;
+#if !defined(__SWITCH2__)
+  allowed &= 0x7;  // the Switch 1's three cores (Switch 2: all the process's, 2026-12-14)
+#endif
   if (!allowed) return false;
-  if (preferred < 0 || preferred >= 3 || !(allowed & (u64(1) << preferred)))
+  if (preferred < 0 || preferred >= 64 || !(allowed & (u64(1) << preferred)))
     preferred = __builtin_ctzll(allowed);
   return RexSwitchSetCurrentThreadMask(preferred, allowed);
 }

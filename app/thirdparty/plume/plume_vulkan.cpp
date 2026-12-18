@@ -60,6 +60,12 @@ namespace plume {
         PipelineRobustnessOff.store(enabled, std::memory_order_relaxed);
     }
 
+    static std::atomic<bool> ShaderFloat16{ false };  // Switch 2 (2026-12-14)
+
+    bool VulkanShaderFloat16() {
+        return ShaderFloat16.load(std::memory_order_relaxed);
+    }
+
     // Writes that may have happened while an image was in this layout. Layouts that only read need no
     // memory dependency (an execution dependency covers write-after-read); unknown contents need none.
     static VkAccessFlags toSrcAccess(RenderTextureLayout layout) {
@@ -2604,7 +2610,11 @@ namespace plume {
         }
 
         if (compatibleSurfaceFormats.empty()) {
-            fprintf(stderr, "No compatible surface formats were found.\n");
+            fprintf(stderr, "No compatible surface formats were found (requested %d; the surface lists", int(requestedFormat));
+            for (uint32_t i = 0; i < surfaceFormatCount; i++) {
+                fprintf(stderr, " %d/%d", int(surfaceFormats[i].format), int(surfaceFormats[i].colorSpace));
+            }
+            fprintf(stderr, ").\n");
             return;
         }
 
@@ -2830,7 +2840,12 @@ namespace plume {
         }
 #endif
         createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#if defined(__SWITCH2__)
+        // mgr-nx Switch 2 port: OunceVK wants the surface's own transform (as Trishula found).
+        createInfo.preTransform = surfaceCapabilities.currentTransform;
+#else
         createInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
         createInfo.compositeAlpha = pickedAlphaFlag;
         createInfo.presentMode = requiredPresentMode;
         createInfo.clipped = VK_TRUE;
@@ -4202,6 +4217,22 @@ namespace plume {
         vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, setIndex, 1, &interfaceSet->vk, dynamicOffsetsCount, dynamicOffsets);
     }
 
+    // Switch 2 (2026-12-15, renut_merged_constant_binds): one vkCmdBindDescriptorSets for several sets, so NVK
+    // rewrites its root table's dynamic buffer arrays once instead of once a set.
+    void VulkanCommandList::setGraphicsDescriptorSetsDynamic(RenderDescriptorSet *const *descriptorSets, uint32_t firstSet, uint32_t setCount, const uint32_t *dynamicOffsets) {
+        assert(activeGraphicsPipelineLayout != nullptr);
+        assert(setCount > 0 && setCount <= 8);
+        assert(firstSet + setCount <= activeGraphicsPipelineLayout->descriptorSetLayouts.size());
+
+        VkDescriptorSet sets[8];
+        for (uint32_t i = 0; i < setCount; i++) {
+            assert(descriptorSets[i] != nullptr);
+            sets[i] = static_cast<const VulkanDescriptorSet *>(descriptorSets[i])->vk;
+        }
+
+        vkCmdBindDescriptorSets(vk, VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout->vk, firstSet, setCount, sets, setCount, dynamicOffsets);
+    }
+
     void VulkanCommandList::setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex) {
         assert(pipelineLayout != nullptr);
         assert(descriptorSet != nullptr);
@@ -4634,6 +4665,12 @@ namespace plume {
             featuresChain = &pipelineRobustnessFeatures;
         }
 
+        // Switch 2 (2026-12-14): half-precision shader arithmetic (core in Vulkan 1.2), for the FP16 FSR.
+        VkPhysicalDeviceShaderFloat16Int8Features float16Int8Features = {};
+        float16Int8Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+        float16Int8Features.pNext = featuresChain;
+        featuresChain = &float16Int8Features;
+
         VkPhysicalDeviceFeatures2 deviceFeatures = {};
         deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         deviceFeatures.pNext = featuresChain;
@@ -4696,6 +4733,15 @@ namespace plume {
             robustnessFeatures.pNext = createDeviceChain;
             createDeviceChain = &robustnessFeatures;
         }
+
+        // Switch 2 (2026-12-14): shaderFloat16 alone (shaderInt8 stays off); shaderInt16 comes with the base features.
+        const bool float16Supported = float16Int8Features.shaderFloat16 && deviceFeatures.features.shaderInt16;
+        if (float16Supported) {
+            float16Int8Features.shaderInt8 = VK_FALSE;
+            float16Int8Features.pNext = createDeviceChain;
+            createDeviceChain = &float16Int8Features;
+        }
+        ShaderFloat16.store(float16Supported, std::memory_order_relaxed);
 
         // banjo-nx: the extension is enabled with the optional ones; its feature has to be asked for too.
         pipelineRobustness = pipelineRobustnessFound && pipelineRobustnessFeatures.pipelineRobustness;

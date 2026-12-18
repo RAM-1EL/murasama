@@ -53,7 +53,9 @@
 
 #include "rex/ui/switch_apm.h"
 
-#if REX_PLATFORM_SWITCH
+// Switch 2 (kaiHEN): no clock or memory-controller writes (apm, clkrst) on a console whose limits we do not know:
+// the no-op versions below, as Trishula only reads the clocks.
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 
 #include <switch.h>
 
@@ -347,7 +349,7 @@ extern "C" void RexSwitchApmWatch(void) {
   }
 }
 
-#else   // !REX_PLATFORM_SWITCH
+#else   // !REX_PLATFORM_SWITCH or REX_PLATFORM_SWITCH2
 extern "C" void RexSwitchApmRequestGpuMhz(int) {}
 extern "C" void RexSwitchApmAllowRam1600(int) {}
 extern "C" void RexSwitchApmApply(void) {}
@@ -355,8 +357,12 @@ extern "C" void RexSwitchApmWatch(void) {}
 #endif  // REX_PLATFORM_SWITCH
 
 
+#if REX_PLATFORM_SWITCH2
+extern "C" void RexSwitchApmCpuBoost(int) {}  // no clock changes on the Switch 2 (see above)
+#else
 extern "C" void RexSwitchApmCpuBoost(int mode) {
   if (mode <= 0) return;
   const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode(mode));
   std::fprintf(stderr, "[apm] appletSetCpuBoostMode(%d) -> 0x%X\n", mode, unsigned(rc));
 }
+#endif  // REX_PLATFORM_SWITCH2

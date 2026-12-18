@@ -159,7 +159,13 @@ if(PLUME_PLATFORM_SWITCH)
 
     # One group, so the linker rescans the driver and its dependencies until nothing new
     # resolves (the driver and its helper archives reference each other).
-    if(PLUME_SWITCH_NO_NVK)
+    # mgr-nx-deko Switch 2 port: OunceVK (kaiHEN). Its libvulkan.a is a linker script for -louncevk: no Mesa helper
+    # archives, no zstd or expat.
+    option(PLUME_SWITCH_OUNCEVK "Switch 2: the Vulkan driver is OunceVK" OFF)
+    if(PLUME_SWITCH_OUNCEVK)
+        message(STATUS "plume: OunceVK ${PLUME_SWITCH_NVK_LIBRARY}")
+        target_link_libraries(plume PUBLIC "${PLUME_SWITCH_NVK_LIBRARY}" z nx)
+    elseif(PLUME_SWITCH_NO_NVK)
         message(STATUS "plume: NVK driver not linked (PLUME_SWITCH_NO_NVK)")
         target_link_libraries(plume PUBLIC zstd z nx)
     else()

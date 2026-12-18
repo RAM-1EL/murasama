@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,11 @@
 #include "renut_engine/gpu/sa2_line_compare.h"
 
 // sa2-nx (2026-10-20): see SnapshotKind below.
+// Switch 2 (2026-12-15): read by app/mgr_src/mgr_collision_census.cpp (the piece census) as well.
+REXCVAR_DEFINE_BOOL(mgr_debris_census, false, "MGR/Diagnostics",
+                    "Diagnostic: every second, the Blade Mode pieces Havok works on and draws, and how long each "
+                    "piece stays in Havok's work")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(sa2_renut_snapshot_deltas, true, "SA2/Renderer",
                     "Renut's renderer: a draw keeps what changed in the device since the device's previous draw (its "
                     "64-byte chunks that differ, and the float constant groups the game marked dirty) instead of a "
@@ -594,9 +600,73 @@ std::string SnapshotDeltaReport() {
   return line;
 }
 
+// Switch 2 (2026-12-15): app/mgr_src/mgr_collision_census.cpp's piece census reads the scene's piece draws (index
+// buffer header in 0xExxxxxxx, not into the shadow map) counted here.
+bool MgrDebrisCensusOn() { return REXCVAR_GET(mgr_debris_census); }
+std::mutex g_debris_draw_mutex;
+uint64_t g_debris_draws = 0, g_debris_headers_total = 0;
+std::unordered_set<u32> g_debris_headers;  // this frame's
+uint64_t TakeDebrisSceneDraws(uint64_t *distinct) {
+  std::lock_guard lock(g_debris_draw_mutex);
+  const uint64_t n = g_debris_draws;
+  *distinct = g_debris_headers_total;
+  g_debris_draws = g_debris_headers_total = 0;
+  return n;
+}
+void NoteDebrisFrame() {
+  std::lock_guard lock(g_debris_draw_mutex);
+  g_debris_headers_total += g_debris_headers.size();
+  g_debris_headers.clear();
+}
+
+// Switch 2 (2026-12-15, renut_shadow_skip_debris): render/draw.cpp.
+extern std::atomic<u32> g_shadow_rt0_va, g_shadow_ds_va;
+bool ShadowSkipDebrisOn();
+bool SkipDebrisPrepassOn();
+
 void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
   FlushDeferredVertices(device_va);
   RunReadyCallbacks();
+  // Switch 2 (2026-12-15, renut_shadow_skip_debris, test AC): a cut piece's draw into the shadow map (index buffer
+  // header in the dynamic pool at 0xExxxxxxx, the device's render target 0 and depth stencil those the render thread
+  // last saw the 1024x1024 shadow map drawn with) is not captured at all: no delta, no queue, no lock. The device
+  // state it leaves goes with the next captured draw's delta (CaptureDelta compares the device with the chain's copy).
+  static const bool skip_debris = ShadowSkipDebrisOn();
+  if (skip_debris && call.indexed && !call.up_indices) {
+    const u8 *d = GuestPtr<const u8>(device_va);
+    auto word = [d](u32 offset) {
+      u32 v;
+      std::memcpy(&v, d + offset, 4);
+      return __builtin_bswap32(v);
+    };
+    const u32 ds = g_shadow_ds_va.load(std::memory_order_relaxed);
+    if (d && ds && (word(d3d::kDeviceOffsetIndexBuffer) >> 28) == 0xE && word(d3d::kDeviceOffsetDepthStencil) == ds &&
+        word(d3d::kDeviceOffsetRenderTargets) == g_shadow_rt0_va.load(std::memory_order_relaxed))
+      return;
+  }
+  // Switch 2 (2026-12-15, renut_skip_debris_prepass, test AJ): a cut piece's depth-only draw (no pixel shader) is not
+  // captured either; the piece's colour draw follows it.
+  static const bool skip_prepass = SkipDebrisPrepassOn();
+  if (skip_prepass && call.indexed && !call.up_indices) {
+    const u8 *d = GuestPtr<const u8>(device_va);
+    u32 header, ps;
+    std::memcpy(&header, d + d3d::kDeviceOffsetIndexBuffer, 4);
+    std::memcpy(&ps, d + d3d::kDeviceOffsetPixelShader, 4);
+    if ((__builtin_bswap32(header) >> 28) == 0xE && ps == 0)
+      return;
+  }
+  static const bool debris_census = MgrDebrisCensusOn();
+  if (debris_census && call.indexed && !call.up_indices) {
+    const u8 *d = GuestPtr<const u8>(device_va);
+    u32 header;
+    std::memcpy(&header, d + d3d::kDeviceOffsetIndexBuffer, 4);
+    header = __builtin_bswap32(header);
+    if ((header >> 28) == 0xE) {
+      std::lock_guard lock(g_debris_draw_mutex);
+      ++g_debris_draws;
+      g_debris_headers.insert(header);
+    }
+  }
   // sa2-nx (2026-10-20, sa2_renut_snapshot_deltas): made and queued under the chain's lock.
   std::unique_lock<std::mutex> chain;
   if (DeltasOn())

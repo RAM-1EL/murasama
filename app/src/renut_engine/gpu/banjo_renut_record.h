@@ -9,7 +9,10 @@
 // banjo-nx's own renderer does the same (its deferred recording, -10-12 % a draw on the console in package 24b).
 #pragma once
 
+#include <cstdint>
+
 namespace plume {
+struct RenderBuffer;
 struct RenderCommandList;
 }
 
@@ -28,4 +31,19 @@ bool IsProxy(const plume::RenderCommandList *cmd);
 void Shutdown();
 void Report(int seconds);  // the "[renut] record worker" line
 
+// Switch 2 (2026-12-16, renut_cost_probe): what one more command of a kind costs NVK. With banjo_renut_ab_target = 20,
+// the A/B's off half plays the probed kind's commands twice (the same command again: same output); the [renut A/B]
+// line's GPU and render thread difference over the commands of that kind a frame is its cost. Called after each
+// [renut A/B] line: with renut_cost_probe = 7 the kinds take turns.
+void CostProbeNext();
+// 8: depth-only draws drawn twice (render/draw.cpp), 9: again with their first primitive only, 11: whole again or
+// under an empty scissor (vertices only) in turn. In the off half while one of them is probed: 1 (whole draw),
+// 2 (first primitive) or 3 (empty scissor); else 0. 12, all under an empty scissor, in turn: 3, then 4 (every index 0:
+// one vertex shaded, so the index and primitive work alone), then 5 (not indexed: each vertex of the range once, so the
+// vertex work without the index buffer or any vertex shaded twice).
+int CostProbeDoubleDraws();
+void CostProbeNoteDoubled(uint32_t vertices, uint64_t vs_hash, uint32_t unique, bool strip, bool wide);
+// Switch 2 (2026-12-16): once per name, the Vulkan memory type a buffer was given (and, the first time, every
+// memory type of the device), for the vertex work study: is the geometry in memory the GPU reads through its cache?
+void LogBufferMemory(const plume::RenderBuffer *buffer, const char *name);
 }  // namespace banjo::renut_gpu::record

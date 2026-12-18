@@ -257,6 +257,9 @@ void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size);
 void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout);
 // banjo-nx (2026-10-19): a layout a texture is only read in (banjo_deko3d_barrier_lean).
 bool ReadOnlyLayout(plume::RenderTextureLayout layout);
+// Whether a change between two read-only layouts skips its barrier (deko3d: banjo_deko3d_barrier_lean; Vulkan:
+// renut_vk_barrier_lean).
+bool ReadOnlyLayoutLean();
 
 // Rebuilds the host levels of a resolve destination (HostTexture::extra_levels)
 // over 'rect' of level 0, in host texels, after a resolve wrote it. Leaves the

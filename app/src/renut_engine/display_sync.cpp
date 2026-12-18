@@ -47,7 +47,10 @@ REXCVAR_DEFINE_INT32(banjo_display_phase_us, 0, "Banjo/Enhancements",
                      "(microseconds)")
     .range(0, 16000);
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
+// Switch 2: libounce's default window is kept. It opens the display through VI2, lazily, with no buffer queue; the
+// Switch 1 copy below opened a vi layer before main(), and the first console run hung there on a black screen (no
+// logs/ folder), leaving the homebrew menu unable to start until a reboot.
 // banjo-nx (2026-10-20): libnx's default window (default_window.o: __nx_win_init, __nx_win_exit, nwindowGetDefault)
 // done here, the same calls in the same order (from its disassembly), so its display gives the refresh thread below
 // its vsync event. A second viOpenDefaultDisplay in the process failed on the console (package 36i's logs: "cannot
@@ -261,7 +264,7 @@ void AtRefresh(uint64_t now, uint64_t period) {
 }
 
 void Run() {
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kVsyncThreadPriority);
   const bool core_ok = RexSwitchPinCurrentThreadToCore(kVsyncThreadCore);
   // 2026-10-20: the default window's display (opened by __nx_win_init above); a display of its own only without it.
@@ -322,7 +325,13 @@ void Run() {
 }  // namespace
 
 void Start() {
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH2
+  // Switch 2: no vsync thread (it reads the vsync event through the Switch 1 vi service); the frame limiter keeps
+  // its own timer.
+  // Start runs at every present: logged once.
+  static std::once_flag once;
+  std::call_once(once, [] { REXLOG_INFO("[display] Switch 2: the frame limiter keeps its own timer (no vi vsync event)"); });
+#elif REX_PLATFORM_SWITCH
   static std::once_flag once;
   std::call_once(once, [] {
     if (REXCVAR_GET(banjo_display_sync))

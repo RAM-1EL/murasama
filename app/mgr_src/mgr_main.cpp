@@ -26,7 +26,12 @@
 #include <rex/input/input_system.h>
 #include <rex/system/xthread.h>
 
+#if defined(__SWITCH2__)
+extern "C" int __system_argc;  // libounce: argv[0] gives the NRO's folder (the log names mgr.toml's test)
+extern "C" char** __system_argv;
+#endif
 #include "mgr_missing_functions.h"
+#include "sa2_pgo.h"  // Switch 2 (2026-12-15): MGR_PGO=generate saves its branch counts (nothing otherwise)
 
 #if defined(MGR_NATIVE_RENDERER) || defined(MGR_RENUT_RENDERER)
 #include "cpu/sa2_enhancements.h"
@@ -185,14 +190,31 @@ class MgrApp : public rex::ReXApp {
 #if defined(MGR_NATIVE_RENDERER)
            "sa2_renderer_native = false\n"
 #endif
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2  // Switch 2: plume's Vulkan back end on OunceVK
            "renut_gpu_backend = \"deko3d\"\n"
 #else
            "renut_gpu_backend = \"vulkan\"\n"
 #endif
            "input_xbox_layout = true\nmgr_shared_input = true\n"
            "sa2_renut_msaa = 0\nswitch_profile_report = false\nswitch_profile_stacks = false\n"
+#if REX_PLATFORM_SWITCH2
+           // Switch 2: a 720p render on the 1080p output (switch2_output_height), upscaled by FSR 1 (renut_fsr). A
+           // 1080p render costs the GPU about 31 ms a frame in fights (no 60 fps); mgr.toml may still ask for it.
+           "sa2_render_height_handheld = 720\nsa2_render_height_docked = 720\n"
+           // The settings kept after the console tests of 2026-12-15 and 16 (mgr-propre.toml): built in, so an old
+           // mgr.toml that lacks them no longer costs a third of the frame rate (mgr_124: 40 fps).
+           "renut_fsr = true\nrenut_fsr_fp16 = true\nrenut_fsr_light = true\n"
+           "banjo_prewarm_threads = 3\nbanjo_background_compile_core = -1\nrenut_frames_ahead = 1\n"
+           "renut_merged_constant_binds = true\nrenut_vertex_base_push = true\nrenut_float_dedupe = true\n"
+           "renut_vk_barrier_lean = true\nrenut_vs_output_trim = true\n"
+           "mgr_havok_skip_piece_pairs = true\nmgr_cut_fast_ears = 1\nmgr_cut_fast_links = 1\n"
+           "renut_shadow_skip_debris = true\nmgr_shadow_skip_debris_entries = 1\n"
+           "renut_skip_debris_prepass = true\nmgr_skip_debris_prepass_entries = 1\n"
+           "mgr_native_memcpy = true\nmgr_native_trig = 1\n"
+           "kernel_critsec_barging = true\nkernel_critsec_spin = 1000\n";
+#else
            "sa2_render_height_handheld = 360\nsa2_render_height_docked = 360\n";
+#endif
 #elif REX_PLATFORM_SWITCH
     // Performance baseline; explicit mgr.toml values still override these.
     return "sa2_renderer_native = true\ninput_xbox_layout = true\n"
@@ -215,6 +237,33 @@ class MgrApp : public rex::ReXApp {
 #if !REX_PLATFORM_SWITCH
     if (!rex::cvar::HasNonDefaultValue("gpu_plugin")) {
       rex::cvar::SetFlagByName("gpu_plugin", "xenos");
+    }
+#endif
+#if defined(__SWITCH2__)
+    {
+      // Which build and which mgr.toml ran (its first line names the test).
+      std::string first = "(not found)";
+      if (__system_argc >= 1 && __system_argv && __system_argv[0]) {
+        std::string path = __system_argv[0];
+        path = path.substr(0, path.find_last_of('/') + 1) + "mgr.toml";
+        if (FILE* f = std::fopen(path.c_str(), "r")) {
+          char line[160] = {};
+          if (std::fgets(line, sizeof(line), f)) first.assign(line, std::strcspn(line, "\r\n"));
+          std::fclose(f);
+        }
+      }
+      REXLOG_INFO("[switch2] build s2.79; mgr.toml: {}", first);
+      // What the kept settings ended up as, the built-in values and mgr.toml's together.
+      std::string kept;
+      for (const char* key : {"renut_fsr_light", "banjo_prewarm_threads", "banjo_background_compile_core",
+                              "renut_frames_ahead", "renut_merged_constant_binds", "renut_vertex_base_push",
+                              "renut_float_dedupe", "renut_vk_barrier_lean", "renut_vs_output_trim",
+                              "mgr_havok_skip_piece_pairs", "mgr_cut_split", "mgr_filter_once", "mgr_cut_spread", "mgr_cut_fast_ears", "mgr_cut_fast_links",
+                              "renut_shadow_skip_debris", "mgr_shadow_skip_debris_entries", "renut_skip_debris_prepass",
+                              "mgr_skip_debris_prepass_entries", "mgr_native_memcpy", "mgr_native_trig",
+                              "kernel_critsec_barging", "kernel_critsec_spin"})
+        kept += std::string(" ") + key + "=" + rex::cvar::GetFlagByName(key);
+      REXLOG_INFO("[switch2] settings:{}", kept);
     }
 #endif
 #if defined(MGR_NATIVE_RENDERER)
@@ -399,6 +448,9 @@ class MgrApp : public rex::ReXApp {
     if (auto* rt = runtime()) {
       mgr::RegisterMissingFunctions(rt->function_dispatcher());
     }
+    // Switch 2 (2026-12-15): the PGO-instrumented build (MGR_PGO=generate) saves its counts to pgo/ next to the NRO
+    // every 2 minutes, at the HOME menu and at exit (src/sa2_pgo.cpp); nothing in other builds.
+    sa2::pgo::Start();
 #if defined(MGR_NATIVE_RENDERER) || defined(MGR_RENUT_RENDERER)
     sa2::enh::StartReport();
     sa2::render::RegisterKeys();
@@ -439,7 +491,13 @@ class MgrApp : public rex::ReXApp {
 #endif
   }
 
+  // Switch 2: the PGO-instrumented build saves its counts at the HOME menu (the game may be closed from there).
+  void OnWindowFocusChanged(bool focused) override {
+    if (!focused) sa2::pgo::DumpNow();
+  }
+
   void OnShutdown() override {
+    sa2::pgo::Stop();  // Switch 2: MGR_PGO=generate
 #if defined(MGR_RENUT_RENDERER)
     sa2::capture::Stop();
     if (banjo::renut_gpu::Active()) renut::gpu::ShutdownRenderer();

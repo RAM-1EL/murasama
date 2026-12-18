@@ -25,6 +25,12 @@
 #include <plume_render_interface_builders.h>
 #include <rex/cvar.h>
 
+// Switch 2 (2026-12-16): see Build.
+REXCVAR_DEFINE_BOOL(renut_vs_output_trim, false, "Banjo/Renut",
+                    "Vulkan: a pipeline's vertex shader writes only the outputs its pixel shader reads (none for a "
+                    "depth-only pipeline), not all 29; the same image")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // banjo-nx (2026-10-17, deko3d renderer): every graphics pipeline's shaders and specialization constants, one line each,
 // for tools/deko3d_variant_cache.py (the DKSH cache of the deko3d back end, compiled on the PC). Any back end: the
 // constants are the renderer's. Written next to the executable.
@@ -472,6 +478,27 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.inputElements = layout.input_elements.data();
   desc.inputElementsCount = uint32_t(layout.input_elements.size());
 
+  // Switch 2 (2026-12-16, renut_vs_output_trim): test AU put ~83 % of a depth-only draw's GPU time in its vertex
+  // work, and every translated vertex shader writes all its 29 outputs (zeros where the Xbox shader wrote none). Here
+  // the vertex shader keeps only the stores to the outputs this pipeline's pixel shader reads (none without one).
+  // Not with a geometry shader (it reads them). The pipeline keeps its own compiled copy; the module goes after.
+  std::unique_ptr<plume::RenderShader> trimmed;
+  static const bool trim = REXCVAR_GET(renut_vs_output_trim);
+  if (trim && IsVulkan() && !desc.geometryShader && key.vertex_shader) {
+    const auto *vs = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
+    const auto *ps = static_cast<const ShaderCacheEntry *>(key.pixel_shader);
+    const uint32_t keep = ps ? PixelShaderInputLocations(*ps) : 0u;
+    uint32_t removed = 0;
+    if (keep != ~0u)
+      trimmed = CreateCachedShaderOutputs(s.device.get(), *vs, keep, &removed);
+    if (trimmed) {
+      desc.vertexShader = trimmed.get();
+      static std::atomic<uint32_t> logged{0};
+      if (logged.fetch_add(1, std::memory_order_relaxed) < 6)
+        RGPU_INFO("renut_vs_output_trim: vs {:016X} with ps {:016X}: outputs kept {:08X}, {} stores removed",
+                  vs->hash, ps ? ps->hash : 0, keep, removed);
+    }
+  }
   auto pipeline = s.device->createGraphicsPipeline(desc);
   if (GraphicsPipelineCreated(pipeline.get())) {
     // Names the guest shaders in captures.

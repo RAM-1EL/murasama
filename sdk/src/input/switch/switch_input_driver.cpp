@@ -6,6 +6,10 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <rex/platform.h>
+#if REX_PLATFORM_SWITCH2
+#include <rex/ui/switch_perf_hud.h>
+#endif
 #include <rex/input/switch/switch_input_driver.h>
 
 #include <algorithm>
@@ -731,6 +735,23 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
     }
   }
   slot.menu_shortcuts = applet_now ? (slot.menu_shortcuts | kBitApplet) : (slot.menu_shortcuts & ~kBitApplet);
+
+#if REX_PLATFORM_SWITCH2
+  /*
+   * Switch 2 port: L3 + R3 shows or hides the performance counter (FPS, resolution, CPU and threads), as in
+   * Trishula. Without L + R; the game still sees both sticks pressed. On the UI thread, like the menus.
+   */
+  const uint64_t kBitHud = uint64_t(1) << 10;
+  constexpr uint64_t kSticks = HidNpadButton_StickL | HidNpadButton_StickR;
+  const bool hud_now = (held & kSticks) == kSticks;
+  const bool hud_before = (slot.menu_shortcuts & kBitHud) != 0;
+  if (hud_now && !hud_before) {
+    REXLOG_INFO("menu shortcut: performance counter");
+    rex::ui::Window* const window = window_ui_.load(std::memory_order_acquire);
+    if (window) window->app_context().CallInUIThread([] { rex::ui::TogglePerfHud(); });
+  }
+  slot.menu_shortcuts = hud_now ? (slot.menu_shortcuts | kBitHud) : (slot.menu_shortcuts & ~kBitHud);
+#endif
 }
 
 void SwitchInputDriver::ShowControllerApplet() {

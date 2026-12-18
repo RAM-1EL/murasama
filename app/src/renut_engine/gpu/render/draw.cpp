@@ -1,7 +1,9 @@
 /**
  * @file    gpu/render/draw.cpp
  */
+#include "renut_engine/gpu/backend/render_thread.h"  // Switch 2: StageMark
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/cache_sweep.h"  // Switch 2: renut_stream_sweep_spread
 
 #include <algorithm>
 #include <array>
@@ -26,6 +28,8 @@
 
 #include <fmt/format.h>
 #include <xxhash.h>
+#include <atomic>
+extern std::atomic<uint64_t> g_sa2_game_frames;  // sa2_capture.cpp: the game's Swaps
 
 #include <rex/system/xmemory.h>
 
@@ -52,8 +56,237 @@
 #include "renut_engine/gpu/banjo_renut_record.h"  // banjo-nx (package 28b)
 #include <rex/cvar.h>
 
+REXCVAR_DEFINE_BOOL(renut_stream_sweep_spread, true, "Renut",
+                    "Switch 2: the vertex and index caches' expired entries go a sixtieth of the cache a frame, those "
+                    "without a copy after 120 frames. false: the whole cache every 60 frames, a freeze of up to 42 ms")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Switch 2 (2026-12-16): see the stream cache's AddChunk.
+REXCVAR_DEFINE_BOOL(renut_stream_cache_device_local, false, "Banjo/Renut",
+                    "Vulkan: the stream cache (the converted vertex and index data) in device-local host-visible "
+                    "memory when the device has it; the same data")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // banjo-nx (2026-10-17, a diagnostic for the deko3d renderer's missing river water): draws that read memexport results
 // as vertices take them through the CPU path (wait for the export, read it back) instead of stream_convert_cs.
+// Switch 2 (2026-12-14, audit B1): ExactCheckFor.
+#if defined(__SWITCH2__)
+#define RENUT_EXACT_STREAMS_MAX_BYTES 4096
+#else
+#define RENUT_EXACT_STREAMS_MAX_BYTES 0
+#endif
+REXCVAR_DEFINE_INT32(renut_exact_streams_max_bytes, RENUT_EXACT_STREAMS_MAX_BYTES, "Banjo/Renut",
+                     "banjo_renut_exact_streams for the vertex and index ranges under this many bytes (the HUD, button "
+                     "prompts); bigger ones get the background check every 4 frames. 0: every range exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Switch 2 (2026-12-15): NVK rewrites its root table's dynamic buffer arrays (5 inline uploads) at each
+// vkCmdBindDescriptorSets; the constant sets that change at a draw (1.7 a draw in play) in one call instead.
+REXCVAR_DEFINE_BOOL(renut_merged_constant_binds, false, "Banjo/Renut",
+                    "The guest constant sets (vertex, pixel, shared) a draw changes, bound in one call when next to "
+                    "each other, instead of one call a set (NVK: fewer root table uploads). Same output")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Switch 2 (2026-12-15): the render thread's time in DrawStateLocked, by phase, every 10 s (where its ~5 us a draw
+// go). The clock reads cost a little; off by default.
+// Switch 2 (2026-12-15, test R): in Blade Mode 55-59 % of the skinning shaders' full float-constant uploads (4 KB) had
+// the same 64 groups as an upload already made in the frame (a piece drawn again for depth, shadow and colour).
+REXCVAR_DEFINE_BOOL(renut_float_dedupe, false, "Banjo/Renut",
+                    "A full float-constant upload (an indexing vertex shader's 4 KB) whose registers match one already "
+                    "made in the frame's upload ring reuses that allocation instead of writing 4 KB again")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Switch 2 (2026-12-15, test AJ): the cut pieces' depth-only draws in the scene (no pixel shader, index buffer in the
+// dynamic pool) are ~40 % of their draws in heavy Blade Mode; their colour pass follows. Read in backend/queued.cpp.
+REXCVAR_DEFINE_BOOL(renut_skip_debris_prepass, false, "Banjo/Renut",
+                    "Blade Mode: the cut pieces' depth-only draws (no pixel shader) are not drawn; their colour draws "
+                    "still write and test depth if the game set them so")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Switch 2 (2026-12-15, test Z): heavy Blade Mode sends 500-720 draws a frame to the 1024x1024 shadow map (150-250 in
+// combat) and 1200 to the scene. Which vertex shaders those are (the cut pieces have their own?), counted by pass.
+// Switch 2 (2026-12-15, test AB): the cut pieces' index buffers have their headers (and data) in the dynamic pool at
+// 0xEEB-0xEF0xxxxx, the level's and the characters' headers at 0x421xxxxx (no shadow draw of combat had another).
+// In heavy Blade Mode they are ~580 of the shadow map's ~670 draws a frame. With this on, a shadow map draw (a
+// 1024x1024 target) whose index buffer header is in 0xE0000000-0xEFFFFFFF is not drawn: the pieces cast no shadow.
+REXCVAR_DEFINE_BOOL(renut_shadow_skip_debris, false, "Banjo/Renut",
+                    "Blade Mode: the cut pieces (index buffers made at run time, headers at 0xE0000000-0xEFFFFFFF) "
+                    "are left out of the 1024x1024 shadow map")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_diag_pass_census, false, "Banjo/Renut",
+                    "Diagnostic: every 10 s, the draws a frame of the shadow map (1024x1024) and of the scene (720 "
+                    "high) by vertex shader, with their average index count")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_diag_draw_phases, false, "Banjo/Renut",
+                    "Diagnostic: the render thread's time per draw by phase (lookups, targets, textures, constants, "
+                    "pipeline, binds, streams...), logged every 10 s")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Switch 2 (2026-12-15): SharedConstants' line at 1024 changed at 86 % of the draws in play (renut_diag_draw_counts),
+// for the 4 bytes of tessellation[3], the vertex index base, and the 1360 bytes were uploaded again for it.
+#if defined(__SWITCH2__)
+#define RENUT_VERTEX_BASE_PUSH true  // tested on console 2026-12-15 (mgr_043): shared constants reused 60-81 %, not 11-20
+#else
+#define RENUT_VERTEX_BASE_PUSH false
+#endif
+REXCVAR_DEFINE_BOOL(renut_vertex_base_push, RENUT_VERTEX_BASE_PUSH, "Banjo/Renut",
+                    "The vertex index base goes in the push constant (PushConstants::VertexBase) instead of "
+                    "SharedConstants, so the shared constants are reused across draws far more often. Same output")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_diag_draw_counts, false, "Banjo/Renut",
+                    "Diagnostic: what each draw's translation does, counted and logged every 10 s (constant uploads and "
+                    "why, the shaders writing the most, shared constant lines, reuses, geometry)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+constexpr int kDrawPhaseCount = 12;
+const char *const kDrawPhaseNames[kDrawPhaseCount] = {
+    "shader lookups", "exports and list", "targets", "fur and no-PS checks", "textures", "shared constants and viewport",
+    "geometry", "constant uploads", "key and pipeline", "binds", "streams", "draw"};
+uint64_t g_draw_phase_ns[kDrawPhaseCount];
+uint64_t g_draw_phase_draws;
+struct DrawPhases {
+  bool on;
+  std::chrono::steady_clock::time_point last;
+  DrawPhases() {
+    static const bool enabled = REXCVAR_GET(renut_diag_draw_phases);
+    on = enabled;
+    if (on) {
+      last = std::chrono::steady_clock::now();
+      ++g_draw_phase_draws;
+    }
+  }
+  void Mark(int phase) {
+    if (!on)
+      return;
+    const auto now = std::chrono::steady_clock::now();
+    g_draw_phase_ns[phase] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
+    last = now;
+  }
+};
+// Switch 2 (2026-12-15): what each draw's translation does, counted (renut_diag_draw_counts).
+struct DrawCounts {
+  uint64_t draws = 0;
+  uint64_t fl_calls[2] = {}, fl_why[2][5] = {}, fl_bytes[2] = {}, fl_full[2] = {};
+  uint64_t sh_reused = 0, sh_uploads = 0, sh_first = 0, sh_lines[22] = {};
+  uint64_t fetch_draws = 0, fetch_bytes = 0;
+  uint64_t tex_reused = 0, tex_slots = 0;
+  uint64_t targets_reused = 0, viewport_reused = 0, key_reused = 0, pipeline_reused = 0;
+  uint64_t indexed = 0, indices = 0, vertices = 0, instanced = 0, exports = 0, depth_only = 0;
+  // Index cache, streams, textures, the kick's flushes.
+  uint64_t idx_cached = 0, idx_converted = 0, idx_converted_count = 0;
+  uint64_t st_bound = 0, st_gpu = 0, st_cached = 0, st_queued = 0, st_fills = 0, st_fill_bytes = 0, st_zero = 0;
+  uint64_t st_fills_flushed = 0, st_fill_ns = 0, tex_fill_ns = 0, flushes = 0;
+  uint64_t tex_memo = 0, tex_bind = 0, tex_bind_ns = 0;
+  // Switch 2 (2026-12-15): the full uploads of indexing (skinning) vertex shaders: how many of their 64 groups of 4
+  // registers differ from the previous upload's bytes, the highest one that does, and the replay's dirty groups.
+  uint64_t sk_uploads = 0, sk_changed_groups = 0, sk_tracked = 0, sk_dirty_groups = 0, sk_top[4] = {},
+           sk_dirty_top[4] = {}, sk_none_changed = 0;
+  // Switch 2 (2026-12-15): of those, how many have the same 64 groups as an upload already made in the frame (a piece
+  // drawn again in another pass: depth, shadow, Blade Mode's second view), the room a per-frame dedupe would have.
+  uint64_t sk_repeat = 0;
+};
+DrawCounts g_counts;
+struct ShaderUploads {
+  uint64_t draws = 0, uploads = 0, bytes = 0;
+};
+std::unordered_map<uint64_t, ShaderUploads> g_shader_uploads[2];
+bool DrawCountsOn() {
+  static const bool on = REXCVAR_GET(renut_diag_draw_counts);
+  return on;
+}
+void ReportDrawCounts() {
+  DrawCounts &c = g_counts;
+  const double d = c.draws ? double(c.draws) : 1.0;
+  static const char *const kStage[2] = {"vertex", "pixel"};
+  for (int st = 0; st < 2; ++st) {
+    REXLOG_INFO("[renut] counts, {} float constants: {} draws, reused {} ({:.0f} %); uploads: {} first in the list, "
+                "{} another shader's literals, {} registers missing, {} values changed; {:.1f} MB written ({:.0f} "
+                "bytes a draw, {:.0f} an upload), {} full 4 KB uploads (indexing shaders)",
+                kStage[st], c.fl_calls[st], c.fl_why[st][0], 100.0 * double(c.fl_why[st][0]) / d, c.fl_why[st][1],
+                c.fl_why[st][2], c.fl_why[st][3], c.fl_why[st][4], double(c.fl_bytes[st]) / 1e6,
+                double(c.fl_bytes[st]) / d,
+                double(c.fl_bytes[st]) / double(std::max<uint64_t>(1, c.fl_calls[st] - c.fl_why[st][0])),
+                c.fl_full[st]);
+    std::vector<std::pair<uint64_t, ShaderUploads>> top(g_shader_uploads[st].begin(), g_shader_uploads[st].end());
+    std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+    std::string line;
+    for (size_t i = 0; i < top.size() && i < 10; ++i)
+      line += fmt::format("{}{:016X} {} draws {} uploads {:.1f} MB", i ? "; " : "", top[i].first, top[i].second.draws,
+                          top[i].second.uploads, double(top[i].second.bytes) / 1e6);
+    REXLOG_INFO("[renut] counts, {} shaders writing the most constants ({} shaders): {}", kStage[st],
+                g_shader_uploads[st].size(), line);
+    g_shader_uploads[st].clear();
+  }
+  std::string lines;
+  for (int i = 0; i < 22; ++i)
+    if (c.sh_lines[i])
+      lines += fmt::format("{}{}: {}", lines.empty() ? "" : ", ", i * 64, c.sh_lines[i]);
+  REXLOG_INFO("[renut] counts, shared constants (1360 bytes): reused {} ({:.0f} %), uploaded {} ({} first in the list); "
+              "the 64-byte lines that changed, by offset: {}",
+              c.sh_reused, 100.0 * double(c.sh_reused) / d, c.sh_uploads, c.sh_first, lines);
+  REXLOG_INFO("[renut] counts, geometry and streams: indices from the cache {} ({:.0f} % of indexed), converted {} "
+              "({:.0f} indices each); vertex streams {:.2f} a draw: {} GPU-converted, {} cached copies, {} queued "
+              "already, {} new fills ({:.1f} MB), {} zero-filled; kick flushes {}: vertex fills converted {} in {:.1f} "
+              "ms, texture fills {:.1f} ms",
+              c.idx_cached, 100.0 * double(c.idx_cached) / double(std::max<uint64_t>(1, c.indexed)), c.idx_converted,
+              double(c.idx_converted_count) / double(std::max<uint64_t>(1, c.idx_converted)), double(c.st_bound) / d,
+              c.st_gpu, c.st_cached, c.st_queued, c.st_fills, double(c.st_fill_bytes) / 1e6, c.st_zero, c.flushes,
+              c.st_fills_flushed, double(c.st_fill_ns) / 1e6, double(c.tex_fill_ns) / 1e6);
+  {
+    const double u = double(std::max<uint64_t>(1, c.sk_uploads));
+    REXLOG_INFO("[renut] counts, skinning uploads (indexing vertex shaders, 64 groups of 4 registers): {} uploads, "
+                "{:.1f} groups changed an upload ({} with none), highest changed group 0-15 {} / 16-31 {} / 32-47 {} / "
+                "48-63 {}; in a tracked replay {}: {:.1f} dirty groups, highest dirty 0-15 {} / 16-31 {} / 32-47 {} / "
+                "48-63 {}",
+                c.sk_uploads, double(c.sk_changed_groups) / u, c.sk_none_changed, c.sk_top[0], c.sk_top[1], c.sk_top[2],
+                c.sk_top[3], c.sk_tracked, double(c.sk_dirty_groups) / double(std::max<uint64_t>(1, c.sk_tracked)),
+                c.sk_dirty_top[0], c.sk_dirty_top[1], c.sk_dirty_top[2], c.sk_dirty_top[3]);
+    REXLOG_INFO("[renut] counts, skinning uploads already made in the same frame (same 64 groups): {} of {} ({:.0f} %)",
+                c.sk_repeat, c.sk_uploads, 100.0 * double(c.sk_repeat) / u);
+  }
+  REXLOG_INFO("[renut] counts, textures: {} slots from the memo, {} bound ({:.1f} ms in BindTextureLocked, {:.2f} us "
+              "each)",
+              c.tex_memo, c.tex_bind, double(c.tex_bind_ns) / 1e6,
+              c.tex_bind ? double(c.tex_bind_ns) / 1e3 / double(c.tex_bind) : 0.0);
+  REXLOG_INFO("[renut] counts, the rest: fetch data {} draws {:.1f} MB; textures reused {} ({:.0f} %), {:.2f} bound a "
+              "draw; reused from the previous draw: targets {} ({:.0f} %), viewport {} ({:.0f} %), key {} ({:.0f} %), "
+              "pipeline {} ({:.0f} %); {} indexed ({:.0f} indices each), {:.0f} vertices a non-indexed draw, {} "
+              "instanced, {} with memexport, {} depth-only",
+              c.fetch_draws, double(c.fetch_bytes) / 1e6, c.tex_reused, 100.0 * double(c.tex_reused) / d,
+              double(c.tex_slots) / d, c.targets_reused, 100.0 * double(c.targets_reused) / d, c.viewport_reused,
+              100.0 * double(c.viewport_reused) / d, c.key_reused, 100.0 * double(c.key_reused) / d,
+              c.pipeline_reused, 100.0 * double(c.pipeline_reused) / d, c.indexed,
+              double(c.indices) / double(std::max<uint64_t>(1, c.indexed)),
+              double(c.vertices) / double(std::max<uint64_t>(1, c.draws - c.indexed)), c.instanced, c.exports,
+              c.depth_only);
+  c = DrawCounts{};
+}
+void ReportDrawPhases() {
+  if (DrawCountsOn()) {
+    static auto last_counts = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_counts >= std::chrono::seconds(10)) {
+      last_counts = now;
+      ReportDrawCounts();
+    }
+  }
+  static const bool enabled = REXCVAR_GET(renut_diag_draw_phases);
+  if (!enabled)
+    return;
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(10))
+    return;
+  last = now;
+  const uint64_t draws = g_draw_phase_draws;
+  uint64_t total = 0;
+  for (uint64_t ns : g_draw_phase_ns)
+    total += ns;
+  std::string line;
+  for (int i = 0; i < kDrawPhaseCount; ++i) {
+    line += fmt::format("{}{} {:.1f} ms ({:.2f} us/draw)", i ? ", " : "", kDrawPhaseNames[i],
+                        double(g_draw_phase_ns[i]) / 1e6, draws ? double(g_draw_phase_ns[i]) / 1e3 / double(draws) : 0.0);
+    g_draw_phase_ns[i] = 0;
+  }
+  g_draw_phase_draws = 0;
+  REXLOG_INFO("[renut] draw phases, 10 s: {} draws, {:.1f} ms in all ({:.2f} us/draw): {}", draws, double(total) / 1e6,
+              draws ? double(total) / 1e3 / double(draws) : 0.0, line);
+}
+}  // namespace
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_no_stream_convert, false, "Banjo/Renut",
                     "Diagnostic: exported streams reach their draws through the CPU (no stream_convert_cs)");
 // banjo-nx (2026-10-17, a diagnostic for the depth of field that banjo_gpu_blend_skip breaks): pixel shaders (their
@@ -291,6 +524,9 @@ struct Bound {
   bool layout = false;
   UploadAllocation zero_stream;
   ConstantUpload vs_constants, ps_constants;
+  // Switch 2 (renut_vertex_base_push): the PushConstants::VertexBase pushed in this list's layout.
+  uint32_t vertex_base = 0;
+  bool vertex_base_valid = false;
   // banjo-nx (2026-10-19, banjo_deko3d_push_constants): the models of the pushed uniform buffers, apart from the ring
   // uploads' (point-sprite draws keep those, and the two must not share one model: emulator verify run 60).
   ConstantUpload pushed_vs, pushed_ps;
@@ -343,6 +579,39 @@ void BindConstantSet(plume::RenderCommandList *cmd, uint32_t set_index, plume::R
   cmd->setGraphicsDescriptorSetDynamic(set, set_index, &offset32, 1);
   g_bound.constant_sets[slot] = set;
   g_bound.constant_offsets[slot] = offset32;
+}
+
+// renut_merged_constant_binds: the three sets (kVertexConstantsSet on), each run of changed ones in one call.
+void BindConstantSets(plume::RenderCommandList *cmd, plume::RenderDescriptorSet *const sets[3],
+                      const uint64_t offsets[3]) {
+  static const bool merged = REXCVAR_GET(renut_merged_constant_binds);
+  if (!merged) {
+    for (uint32_t i = 0; i < 3; ++i)
+      BindConstantSet(cmd, kVertexConstantsSet + i, sets[i], offsets[i]);
+    return;
+  }
+  uint32_t i = 0;
+  while (i < 3) {
+    const uint32_t offset32 = uint32_t(offsets[i]);
+    if (g_bound.constant_sets[i] == sets[i] && g_bound.constant_offsets[i] == offset32) {
+      ++i;
+      continue;
+    }
+    plume::RenderDescriptorSet *run_sets[3];
+    uint32_t run_offsets[3];
+    const uint32_t first = i;
+    while (i < 3 && !(g_bound.constant_sets[i] == sets[i] && g_bound.constant_offsets[i] == uint32_t(offsets[i]))) {
+      run_sets[i - first] = sets[i];
+      run_offsets[i - first] = uint32_t(offsets[i]);
+      g_bound.constant_sets[i] = sets[i];
+      g_bound.constant_offsets[i] = uint32_t(offsets[i]);
+      ++i;
+    }
+    if (i - first == 1)
+      cmd->setGraphicsDescriptorSetDynamic(run_sets[0], kVertexConstantsSet + first, run_offsets, 1);
+    else
+      cmd->setGraphicsDescriptorSetsDynamic(run_sets, kVertexConstantsSet + first, i - first, run_offsets);
+  }
 }
 
 // The last declaration a draw looked up by VA (otherwise a registry lookup
@@ -404,6 +673,23 @@ void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBuf
   b.set = true;
   b.view = view;
   b.slot = slot;
+}
+
+// Switch 2 (2026-12-16, renut_cost_probe = 12): an index buffer of zeros, made once (the render thread) and never freed:
+// a static's destructor would run after the device's.
+constexpr uint32_t kProbeZeroBytes = 1u << 20;
+const plume::RenderBuffer *ProbeZeroIndices() {
+  static const plume::RenderBuffer *const zeros = []() -> const plume::RenderBuffer * {
+    auto buffer = State().device->createBuffer(
+        plume::RenderBufferDesc::UploadBuffer(kProbeZeroBytes, plume::RenderBufferFlag::INDEX));
+    void *mapped = buffer ? buffer->map() : nullptr;
+    if (!mapped)
+      return nullptr;
+    std::memset(mapped, 0, kProbeZeroBytes);
+    buffer->unmap();
+    return buffer.release();
+  }();
+  return zeros;
 }
 
 void SetIndexBuffer(plume::RenderCommandList *cmd, const plume::RenderIndexBufferView &view) {
@@ -574,6 +860,8 @@ constexpr u32 kStableFlushes = 3;
 constexpr uint64_t kCacheVerifyFrames = 4;
 constexpr u32 kMaxCacheDrops = 3;
 constexpr uint64_t kStreamCacheIdleFrames = 3600;
+constexpr uint64_t kBareEntryIdleFrames = 120;   // Switch 2: renut_stream_sweep_spread
+constexpr size_t kSweepStreamBuckets = 1u << 16;
 constexpr uint64_t kStreamCacheMaxBytes = 768ull << 20;
 uint64_t g_stream_cache_bytes = 0;
 uint64_t g_stream_cache_frame = 0;
@@ -583,6 +871,26 @@ uint64_t g_stream_cache_frame = 0;
 uint64_t g_flush_serial = 0;
 // banjo-nx (package 28, banjo_renut_diag_resolve_trace): draws since the last change of targets.
 uint32_t g_trace_draws = 0;
+// Switch 2 (2026-12-16, banjo_renut_diag_resolve_trace): the traced frame's draws since the last [trace] line, by
+// depth state and colour writes: is the scene's depth prepass redundant (colour draws GEQUAL with z write)?
+struct TraceKind {
+  uint32_t draws = 0;
+  uint64_t indices = 0;
+};
+std::map<uint32_t, TraceKind> g_trace_kinds;  // key: depth control bits 0-6 | colour written << 8 | pixel shader << 9
+
+void TraceDrawKinds() {
+  if (g_trace_kinds.empty())
+    return;
+  static const char *const kFunc[8] = {"never", "less", "equal", "lequal", "greater", "notequal", "gequal", "always"};
+  std::string line;
+  for (const auto &[key, k] : g_trace_kinds)
+    line += fmt::format(" {}{} z {}{}{}: {} draws {} indices;", (key & 0x100) ? "colour" : "no colour",
+                        (key & 0x200) ? "" : " (no PS)", (key & 2) ? kFunc[(key >> 4) & 7] : "off",
+                        (key & 4) ? " write" : "", (key & 1) ? " stencil" : "", k.draws, k.indices);
+  RGPU_INFO("[trace]   draws:{}", line);
+  g_trace_kinds.clear();
+}
 
 // A cached copy's memory: part of one of the pool's buffers.
 struct PoolSpan {
@@ -661,8 +969,20 @@ private:
   // The index of a new chunk of at least 'min_size' bytes, or UINT32_MAX.
   u32 AddChunk(uint64_t min_size) {
     const uint64_t size = std::max(kChunkSize, min_size);
-    auto buffer = State().device->createBuffer(plume::RenderBufferDesc::UploadBuffer(
-        size, plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX));
+    plume::RenderBufferDesc desc = plume::RenderBufferDesc::UploadBuffer(
+        size, plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX);
+    // Switch 2 (2026-12-16, renut_stream_cache_device_local): the converted geometry in memory that is device-local
+    // as well as host-visible (plume's GPU_UPLOAD heap) when the device has such a type; else as before.
+    static const bool device_local = REXCVAR_GET(renut_stream_cache_device_local);
+    std::unique_ptr<plume::RenderBuffer> buffer;
+    if (device_local) {
+      plume::RenderBufferDesc local = desc;
+      local.heapType = plume::RenderHeapType::GPU_UPLOAD;
+      buffer = State().device->createBuffer(local);
+    }
+    if (!buffer)
+      buffer = State().device->createBuffer(desc);
+    banjo::renut_gpu::record::LogBufferMemory(buffer.get(), "vertex and index cache chunk");
     void *mapped = buffer ? buffer->map() : nullptr;
     if (!mapped)
       return UINT32_MAX;
@@ -759,6 +1079,13 @@ public:
 
   void Clear() { std::fill(std::begin(slots_), std::end(slots_), Slot{}); }
 
+  // Switch 2 (renut_stream_sweep_spread): one entry is about to be erased. Only its hash's slot can hold it.
+  void Forget(const Entry &entry) {
+    Slot &slot = slots_[Index(Hash{}(entry.first))];
+    if (slot.entry == &entry)
+      slot = Slot{};
+  }
+
 private:
   struct Slot {
     size_t hash = 0;
@@ -788,6 +1115,16 @@ StreamCache g_stream_cache;
 EntryMemo<StreamCache, StreamKeyHash, 12> g_stream_memo;  // banjo-nx: 4,096 slots of a key each (proposal 9)
 
 // Whether a cached copy last checked in 'checked_frame' is due a check now.
+// Switch 2 (2026-12-14, audit B1): banjo_renut_exact_streams for the small ranges only. On the console, every change
+// the exact checks found in 10 s was in a range under 4 KB (the HUD, button prompts: 1,184 of 599,204 checks), none
+// in the 4 KB-1 MB ones, which were 93 % of the 10 GB read. The bigger ranges go to Renut's background check (one
+// frame in kCacheVerifyFrames); a range that does change is dropped when that check finds it, and after
+// kMaxCacheDrops drops is not cached any more. 0: every range exact, as before.
+bool ExactCheckFor(uint64_t bytes) {
+  static const uint64_t max_bytes = uint64_t(std::max(0, REXCVAR_GET(renut_exact_streams_max_bytes)));
+  return banjo::renut_gpu::ExactStreamsOn() && (max_bytes == 0 || bytes < max_bytes);
+}
+
 bool CacheCheckDue(uint64_t checked_frame) {
   return checked_frame == UINT64_MAX || g_stream_cache_frame - checked_frame >= kCacheVerifyFrames;
 }
@@ -1256,6 +1593,7 @@ bool BindTargets(const Targets &t) {
   if (!framebuffer)
     return false;
   if (banjo::renut_gpu::ResolveTraceOn() && g_bound.framebuffer != framebuffer) {
+    TraceDrawKinds();
     RGPU_INFO("[trace] targets: {} draws before; now {} colour {:08X} {:08X} ({}x{} fmt {} samples {}), depth {:08X} "
               "({}x{} samples {})",
               g_trace_draws, t.color_count, t.color_count ? t.colors[0]->guest_va : 0,
@@ -1668,6 +2006,18 @@ u32 GroupRegisters(const u32 used[8], u32 group) {
 // when it holds them with the same bytes. Only the groups holding a register
 // the shader reads are written, whole: fixed-size copies the compiler keeps
 // inline, where a run of registers at a time cost a branch per register.
+bool VertexBasePushOn() {  // Switch 2: renut_vertex_base_push
+  static const bool on = REXCVAR_GET(renut_vertex_base_push);
+  return on;
+}
+
+// Switch 2 (2026-12-15, renut_diag_draw_counts): the last call's outcome. why: 0 reused, 1 no upload yet in the list,
+// 2 another shader's literals, 3 registers the last upload does not hold, 4 a register's bytes differ.
+struct FloatUploadOutcome {
+  int why = 0;
+  uint32_t bytes = 0;
+};
+FloatUploadOutcome g_float_outcome;
 UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32 used[8],
                                       ConstantUpload &last, const ShaderCacheEntry *entry) {
   // banjo-nx (banjo_gpu_literals_cbuf): the shader's literal registers it reads from the constant buffer hold its
@@ -1675,8 +2025,12 @@ UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32
   // not reused for it.
   const ShaderCacheEntry *literals = entry && entry->literalCount ? entry : nullptr;
   bool reuse = bool(last.alloc) && (!literals || last.literals == literals);
+  g_float_outcome.why = !last.alloc ? 1 : !reuse ? 2 : 0;
+  g_float_outcome.bytes = 0;
   for (u32 word = 0; reuse && word < 8; ++word)
     reuse = !(used[word] & ~last.valid[word]);
+  if (!reuse && !g_float_outcome.why)
+    g_float_outcome.why = 3;
   // Within the replay that last matched 'last', only groups written since can
   // differ (the running device is the same throughout a replay).
   const bool tracked = constants.replay && last.replay == constants.replay;
@@ -1701,6 +2055,8 @@ UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32
     }
     reuse = diff == 0;
   }
+  if (!reuse && !g_float_outcome.why)
+    g_float_outcome.why = 4;
   if (reuse) {
     if (constants.replay && !tracked) {
       // Every register the draw reads now matches: keep just those, and
@@ -1724,9 +2080,101 @@ UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32
         need = std::max(need, (l.reg + 1) * 16u);
     }
   }
+  g_float_outcome.bytes = need;
+  if (DrawCountsOn() && need >= 256 * 16 && last.alloc) {
+    DrawCounts &c = g_counts;
+    ++c.sk_uploads;
+    int top = -1;
+    for (u32 group = 0; group < 64; ++group) {
+      if (std::memcmp(last.bytes + group * kConstantGroupBytes, constants.Register(group * 4), kConstantGroupBytes)) {
+        ++c.sk_changed_groups;
+        top = int(group);
+      }
+    }
+    {
+      // Per-frame set of the full uploads' contents (a hash of the 64 groups).
+      static std::unordered_set<uint64_t> seen;
+      static uint64_t seen_frame = ~uint64_t(0);
+      const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+      if (frame != seen_frame || seen.size() > 65536) {
+        seen.clear();
+        seen_frame = frame;
+      }
+      uint64_t h = 0;
+      for (u32 group = 0; group < 64; ++group)
+        h = XXH3_64bits_withSeed(constants.Register(group * 4), kConstantGroupBytes, h);
+      if (!seen.insert(h).second)
+        ++c.sk_repeat;
+    }
+    if (top < 0)
+      ++c.sk_none_changed;
+    else
+      ++c.sk_top[top / 16];
+    if (tracked) {
+      ++c.sk_tracked;
+      c.sk_dirty_groups += uint64_t(std::popcount(dirty));
+      if (dirty)
+        ++c.sk_dirty_top[(63 - std::countr_zero(dirty)) / 16];  // bit 63 - group, as in the reuse check
+    }
+  }
+  // Switch 2 (2026-12-15, renut_float_dedupe): a full upload whose groups (and literals) match one made earlier in this
+  // ring generation reuses its allocation: same bytes in the same live memory.
+  static const bool dedupe = REXCVAR_GET(renut_float_dedupe);
+  struct DedupeEntry {
+    uint64_t hash;
+    const ShaderCacheEntry *literals;
+    uint32_t need;
+    UploadAllocation alloc;
+  };
+  static DedupeEntry dedupe_table[1024];
+  static const UploadRing *dedupe_ring = nullptr;
+  static uint64_t dedupe_generation = ~uint64_t(0);
+  uint64_t dedupe_hash = 0;
+  DedupeEntry *dedupe_slot = nullptr;
+  if (dedupe && need >= 256 * 16) {
+    const UploadRing &ring = Video::UploadsLocked();
+    if (&ring != dedupe_ring || ring.Generation() != dedupe_generation) {
+      for (DedupeEntry &e : dedupe_table) e.alloc = UploadAllocation{};
+      dedupe_ring = &ring;
+      dedupe_generation = ring.Generation();
+    }
+    for (uint64_t remaining = groups; remaining;) {
+      const u32 group = u32(std::countl_zero(remaining));
+      remaining &= ~(uint64_t(1) << (63 - group));
+      dedupe_hash = XXH3_64bits_withSeed(constants.Register(group * 4), kConstantGroupBytes, dedupe_hash ^ group);
+    }
+    dedupe_hash ^= uint64_t(need) * 0x9E3779B97F4A7C15ull;
+    dedupe_slot = &dedupe_table[dedupe_hash % 1024];
+    if (dedupe_slot->alloc && dedupe_slot->hash == dedupe_hash && dedupe_slot->literals == literals &&
+        dedupe_slot->need == need) {
+      // Same state as the upload path leaves: the groups' bytes, valid, the literal registers out of valid.
+      for (uint64_t remaining = groups; remaining;) {
+        const u32 group = u32(std::countl_zero(remaining));
+        remaining &= ~(uint64_t(1) << (63 - group));
+        std::memcpy(last.bytes + group * kConstantGroupBytes, constants.Register(group * 4), kConstantGroupBytes);
+      }
+      std::memcpy(last.valid, summary.valid, sizeof(last.valid));
+      last.literals = literals;
+      if (literals) {
+        for (u32 i = 0; i < literals->literalCount; ++i) {
+          const ShaderLiteral &l = g_shaderLiterals[literals->literalOffset + i];
+          if (l.reg < 256)
+            last.valid[l.reg / 32] &= ~(1u << (l.reg % 32));
+        }
+      }
+      last.alloc = dedupe_slot->alloc;
+      last.replay = constants.replay;
+      if (constants.replay)
+        *constants.dirty = 0;
+      g_float_outcome.bytes = 0;
+      return last.alloc;
+    }
+  }
   UploadAllocation alloc = Video::UploadsLocked().AllocateWithRoom(need, kFloatConstantsUboBytes, 256);
   if (!alloc)
     return alloc;
+  if (dedupe_slot)
+    *dedupe_slot = DedupeEntry{dedupe_hash, literals, need, alloc};
   auto *out = static_cast<u8 *>(alloc.cpu);
   // banjo-nx (2026-10-18): register 256, zero (pass bonerow of tools/deko3d_glsl_opt.py), for a shader that indexes.
   if (need > 256 * 16)
@@ -2110,10 +2558,19 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       sc.sampler_indices[r] = m.sampler;
       if (slot_fx)
         slot_fx[r] = m.fx;
+      if (DrawCountsOn())
+        ++g_counts.tex_memo;
       continue;
     }
     BindEffects fx;
+    const bool count_bind = DrawCountsOn();
+    const auto bind_start = count_bind ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
+    if (count_bind) {
+      ++g_counts.tex_bind;
+      g_counts.tex_bind_ns += uint64_t(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - bind_start).count());
+    }
     if (slot_fx)
       slot_fx[r] = fx;
     const uint32_t dim = binding.dimension == TextureDimension::Tex3D  ? 1
@@ -2296,7 +2753,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
     return false;
   CachedIndices &c = entry->second;
   c.last_used = g_stream_cache_frame;
-  if (banjo::renut_gpu::ExactStreamsOn()) {
+  if (ExactCheckFor(uint64_t(key.count) * (key.is32 ? 4 : 2))) {
     // banjo-nx (2026-10-17): banjo_renut_exact_streams, as for streams. A changed range is dropped and the draw reads
     // it itself (TrackIndices hashes it again).
     if (c.proven_flush != g_flush_serial &&
@@ -2393,11 +2850,18 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
       // during the call; these are an index buffer's.
       index_key = IndexKey{src, call.count, call.primitive, endian, is32};
       cacheable_indices = call.count <= kMaxDrawIndices;
-      if (cacheable_indices && CachedIndexDraw(index_key, call, g))
+      if (cacheable_indices && CachedIndexDraw(index_key, call, g)) {
+        if (DrawCountsOn())
+          ++g_counts.idx_cached;
         return true;
+      }
     }
     if (!ReadIndices(src, call.count, is32, endian))
       return false;
+    if (DrawCountsOn()) {
+      ++g_counts.idx_converted;
+      g_counts.idx_converted_count += call.count;
+    }
     if (expand)
       ExpandIndices(call.primitive);
     if (g_indices.empty())
@@ -2717,7 +3181,11 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used)
       continue;
+    if (DrawCountsOn())
+      ++g_counts.st_bound;
     if (gpu_streams.bytes[stream]) {
+      if (DrawCountsOn())
+        ++g_counts.st_gpu;
       {
         static const uint64_t want = [] {
           const std::string v = REXCVAR_GET(banjo_renut_diag_stream_dump_vs);
@@ -2758,7 +3226,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     if (queued && src.stride) {
       cached = &g_stream_memo.Get(g_stream_cache, key, true)->second;
       cached->last_used = g_stream_cache_frame;
-      if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
+      if (cached->copy && ExactCheckFor(uint64_t(key.count) * key.stride)) {
         // banjo-nx (2026-10-17): banjo_renut_exact_streams. The copy's guest bytes hashed whole on its first use
         // after each kick; changed, it is dropped and the stream converted below, as an uncached one.
         if (cached->proven_flush != g_flush_serial &&
@@ -2784,6 +3252,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         g_stream_verifier.Submit(key, cached->hash);
       }
       if (cached->copy) {
+        if (DrawCountsOn())
+          ++g_counts.st_cached;
         if (dumped)
           RGPU_INFO("[streamdump] stream {}: bound the cached copy ({} bytes)", stream, cached->bytes);
         const plume::RenderVertexBufferView view(cached->copy.Ref(), cached->bytes);
@@ -2800,6 +3270,14 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
+    if (DrawCountsOn()) {
+      g_counts.st_queued += reused;
+      g_counts.st_zero += !fills;
+      if (fills && !reused) {
+        ++g_counts.st_fills;
+        g_counts.st_fill_bytes += uint64_t(count) * src.stride;
+      }
+    }
     // Conversion writes every vertex; only an unfilled buffer needs zeros.
     if (!fills)
       std::memset(alloc.cpu, 0, bytes);
@@ -4028,8 +4506,21 @@ VertexDeclarationRecord &NoDeclaration() {
 namespace detail {
 
 void FinishRecordingLocked(VideoState &) {
+  if (!DrawCountsOn()) {
+    FlushVertexFillsLocked();
+    FlushTextureFillsLocked();
+    return;
+  }
+  // Switch 2 (renut_diag_draw_counts): the kick's conversions, timed.
+  const auto t0 = std::chrono::steady_clock::now();
+  g_counts.st_fills_flushed += g_stream_fills.size();
   FlushVertexFillsLocked();
+  const auto t1 = std::chrono::steady_clock::now();
   FlushTextureFillsLocked();
+  const auto t2 = std::chrono::steady_clock::now();
+  ++g_counts.flushes;
+  g_counts.st_fill_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  g_counts.tex_fill_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
 }
 
 } // namespace detail
@@ -4067,25 +4558,41 @@ u32 SetReplayPredicationLocked(u32 mask) {
 // rasterizer either way (no SV_Depth), so the targets get the same values; the shader's constants and textures are not
 // set up, and its draws share one pipeline per vertex shader and state, whose vertex outputs NVK drops (linked stages).
 bool DrawsWithoutPixelShader(const GuestDevice &device, const Targets &t, const ShaderRecord &ps) {
-  if (!t.depth || !ps.entry || !banjo::renut_gpu::DepthOnlyOn())
+  using banjo::renut_gpu::CountDepthOnlyReject;  // Switch 2 (2026-12-14): why, for the 10 s line
+  if (!t.depth || !ps.entry || !banjo::renut_gpu::DepthOnlyOn()) {
+    if (t.depth)
+      CountDepthOnlyReject(0);
     return false;
+  }
   // sa2-nx (2026-10-20): the colour mask first (every SA2 draw writes colour: one word instead of the shader's export
   // constants); all the checks only read, so their order does not change the answer.
   const d3d::Device &dev = device.dev();
   const u32 color_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFFFF;  // MakeKey's; 4 bits per target
-  if (t.color_count && (color_mask & ((1u << (4 * t.color_count)) - 1u)))
+  if (t.color_count && (color_mask & ((1u << (4 * t.color_count)) - 1u))) {
+    CountDepthOnlyReject(1);
     return false;
+  }
   const ShaderCacheEntry &e = *ps.entry;
-  if (e.shaderFlags & (kShaderFlagPixelKill | kShaderFlagPixelDepth))
+  if (e.shaderFlags & (kShaderFlagPixelKill | kShaderFlagPixelDepth)) {
+    CountDepthOnlyReject((e.shaderFlags & kShaderFlagPixelKill) ? 2 : 3);
     return false;
+  }
   for (const u32 m : e.memExportConstants) {
-    if (m)
+    if (m) {
+      CountDepthOnlyReject(4);
       return false;
+    }
   }
   const u32 color_control = dev.m_ControlPacket.ColorControl;
-  if ((color_control & 8) && (color_control & 7) != 7)  // the alpha test, as sc.alpha_test_func
+  if ((color_control & 8) && (color_control & 7) != 7) {  // the alpha test, as sc.alpha_test_func
+    CountDepthOnlyReject(5);
     return false;
-  return ((color_control >> 4) & 1) == 0;  // alpha to coverage, as MakeKey's
+  }
+  if (((color_control >> 4) & 1) != 0) {  // alpha to coverage, as MakeKey's
+    CountDepthOnlyReject(6);
+    return false;
+  }
+  return true;
 }
 
 // banjo-nx (2026-10-18, matching RenderDoc captures of Ryujinx to the game's shaders): banjo_renut_diag_draw_log_s
@@ -4160,8 +4667,127 @@ bool SameTargets(const Targets &a, const Targets &b) {
   return true;
 }
 
+
+// renut_shadow_skip_debris: the shadow map's target words (render target 0, depth stencil) as the render thread last
+// saw them; read by QueueDraw on the game's thread.
+std::atomic<u32> g_shadow_rt0_va{0}, g_shadow_ds_va{0};
+bool ShadowSkipDebrisOn() { return REXCVAR_GET(renut_shadow_skip_debris); }
+bool SkipDebrisPrepassOn() { return REXCVAR_GET(renut_skip_debris_prepass); }
+
+// renut_diag_pass_census (render thread only).
+void PassCensus(const Targets &t, const ShaderRecord *vs, const ShaderRecord *ps, const DrawCall &call, u32 ib_va,
+                u32 ib_addr, u32 depth_control) {
+  struct Entry {
+    uint64_t draws = 0, count = 0;
+  };
+  static std::unordered_map<uint64_t, Entry> table[3];
+  // Test AB (2026-12-15): the shadow map's draws by where their indices are (the index buffer's physical address,
+  // by MB) and the headers' (virtual, by MB): are the cut pieces' buffers in a place of their own?
+  static std::unordered_map<uint64_t, Entry> ib_regions;
+  // Test AJ (2026-12-15): the cut pieces' draws outside the shadow map (index buffer header in 0xExxxxxxx; test AI:
+  // ~7 draws a piece, 1,700 a frame in heavy Blade Mode) by pass: target size, colour targets, depth-only, shaders.
+  struct DebrisPass {
+    u32 width, height, colors, depth_control;
+    uint64_t vs, ps;
+    uint64_t draws = 0, count = 0;
+  };
+  static std::unordered_map<uint64_t, DebrisPass> debris;
+  static auto last = std::chrono::steady_clock::now();
+  static uint64_t last_frame = g_sa2_game_frames.load();
+  const HostSurface *first = t.color_count ? t.colors[0] : t.depth;
+  if (first && vs) {
+    const int kind = first->width == 1024 && first->height == 1024 ? 0 : first->height == 720 ? 1 : 2;
+    Entry &e = table[kind][vs->hash ^ (ps ? 0 : 1)];
+    ++e.draws;
+    e.count += call.count;
+    if (kind != 0 && (ib_va >> 28) == 0xE) {
+      const uint64_t ps_hash = ps ? ps->hash : 0;
+      const uint64_t key = vs->hash * 31 ^ ps_hash * 7 ^ (uint64_t(first->width) << 48) ^
+                           (uint64_t(first->height) << 32) ^ t.color_count ^ (uint64_t(depth_control & 0xFF) << 8);
+      DebrisPass &d = debris[key];
+      d.width = first->width;
+      d.height = first->height;
+      d.colors = t.color_count;
+      d.depth_control = depth_control;
+      d.vs = vs->hash;
+      d.ps = ps_hash;
+      ++d.draws;
+      d.count += call.count;
+    }
+    if (kind == 0) {
+      Entry &r = ib_regions[(uint64_t(ib_va >> 20) << 32) | (ib_addr >> 20)];
+      ++r.draws;
+      r.count += call.count;
+    }
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(10))
+    return;
+  last = now;
+  const uint64_t frame = g_sa2_game_frames.load();
+  const double frames = double(std::max<uint64_t>(frame - last_frame, 1));
+  last_frame = frame;
+  static const char *const kNames[3] = {"shadow map 1024", "scene 720", "other targets"};
+  for (int kind = 0; kind < 3; ++kind) {
+    std::vector<std::pair<uint64_t, uint64_t>> v;
+    uint64_t total = 0;
+    for (const auto &[k, e] : table[kind]) {
+      v.push_back({e.draws, k});
+      total += e.draws;
+    }
+    std::sort(v.rbegin(), v.rend());
+    std::string line;
+    for (size_t i = 0; i < v.size() && i < 10; ++i) {
+      const Entry &e = table[kind][v[i].second];
+      line += fmt::format(" VS {:016X}{} {:.0f} (avg {:.0f} indices);", v[i].second & ~1ull,
+                          (v[i].second & 1) ? " depth-only" : "", double(e.draws) / frames,
+                          double(e.count) / double(e.draws));
+    }
+    REXLOG_INFO("[renut] pass census, {}: {:.0f} draws a frame, {} shaders:{}", kNames[kind], double(total) / frames,
+                v.size(), line);
+    table[kind].clear();
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> v;
+  for (const auto &[k, e] : ib_regions)
+    v.push_back({e.draws, k});
+  std::sort(v.rbegin(), v.rend());
+  std::string line;
+  for (size_t i = 0; i < v.size() && i < 14; ++i) {
+    const Entry &e = ib_regions[v[i].second];
+    line += fmt::format(" header {:03X}xxxxx data {:03X}xxxxx: {:.0f} (avg {:.0f});", uint32_t(v[i].second >> 32),
+                        uint32_t(v[i].second & 0xFFFFFFFF), double(e.draws) / frames,
+                        double(e.count) / double(e.draws));
+  }
+  REXLOG_INFO("[renut] pass census, shadow map index buffers by MB ({} regions):{}", v.size(), line);
+  ib_regions.clear();
+  {
+    std::vector<std::pair<uint64_t, uint64_t>> d;
+    uint64_t total = 0;
+    for (const auto &[k, e] : debris) {
+      d.push_back({e.draws, k});
+      total += e.draws;
+    }
+    std::sort(d.rbegin(), d.rend());
+    std::string pieces;
+    for (size_t i = 0; i < d.size() && i < 12; ++i) {
+      const DebrisPass &e = debris[d[i].second];
+      // RB_DEPTHCONTROL: bit 1 z test, bit 2 z write, bits 4-6 the function (1 less, 2 equal, 3 less or equal).
+      pieces += fmt::format(" {}x{} {} colour{} z test {} write {} func {} VS {:016X} PS {}: {:.0f} (avg {:.0f} "
+                            "indices);",
+                            e.width, e.height, e.colors, e.colors == 1 ? "" : "s", (e.depth_control >> 1) & 1,
+                            (e.depth_control >> 2) & 1, (e.depth_control >> 4) & 7, e.vs,
+                            e.ps ? fmt::format("{:016X}", e.ps) : std::string("none"), double(e.draws) / frames,
+                            double(e.count) / double(e.draws));
+    }
+    REXLOG_INFO("[renut] pass census, cut pieces outside the shadow map: {:.0f} draws a frame, {} kinds:{}",
+                double(total) / frames, d.size(), pieces);
+    debris.clear();
+  }
+}
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ++g_trace_draws;
+  DrawPhases phases;  // Switch 2: renut_diag_draw_phases
   auto &s = State();
   const GuestDevice device(device_state);
   if (!device.valid())
@@ -4217,6 +4843,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
     return false;
   }
+  phases.Mark(0);
   // Earlier memexport results reach guest memory before this draw reads them
   // (WaitForExportsLocked may submit the list: before anything is recorded).
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
@@ -4255,6 +4882,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (!host_vs || (ps && !host_ps))
     return false;  // missing from the shader cache (captured for the next build)
 
+  phases.Mark(1);
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's targets when the device's target words (bytes
   // 12816-12835) did not change, no target was built, retired or rebound since (the surface epoch), and the targets'
   // descriptor words (which GetHostSurfaceLocked reads in guest memory) are the same.
@@ -4299,6 +4927,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         SurfaceDescWords(g_targets_reuse.va[i], g_targets_reuse.desc[i]);
       }
       g_targets_reuse.targets = targets;
+    }
+  }
+  phases.Mark(2);
+  // Switch 2 (2026-12-15, renut_shadow_skip_debris): see the cvar.
+  static const bool skip_debris = REXCVAR_GET(renut_shadow_skip_debris);
+  if (skip_debris && call.indexed && !call.up_indices) {
+    const HostSurface *first = targets.color_count ? targets.colors[0] : targets.depth;
+    if (first && first->width == 1024 && first->height == 1024) {
+      // The shadow map's target words, for QueueDraw (backend/queued.cpp) to leave the pieces out on the game's
+      // thread, before their capture.
+      g_shadow_rt0_va.store(device.U32(d3d::kDeviceOffsetRenderTargets), std::memory_order_relaxed);
+      g_shadow_ds_va.store(device.U32(d3d::kDeviceOffsetDepthStencil), std::memory_order_relaxed);
+      const u32 header = device.U32(d3d::kDeviceOffsetIndexBuffer);
+      if ((header >> 28) == 0xE)
+        return true;
     }
   }
   // banjo-nx (2026-10-20, NOT exact, banjo_renut_fur_shells = N > 1, the user's call): the fur family's meshes are drawn
@@ -4366,6 +5009,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
 #endif
 
+  phases.Mark(3);
   // Everything that records copies or barriers comes before the framebuffer.
   SharedConstants sc;
   // sa2-nx (2026-10-20, sa2_renut_shared_partial_clear): FillTextures writes all 128 texture and 32 sampler words (its
@@ -4472,6 +5116,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     treuse.seq = chain.seq;
   g_handover_targets = nullptr;
 
+  phases.Mark(4);
   const d3d::Device &dev = device.dev();
   const u8 *bools = reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderB[0]);
   // banjo-nx (2026-10-19, render-thread proposal 22): SwapEndian(2, ...) (8in32) inline: eight byte swaps, vectorised.
@@ -4554,6 +5199,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     sc.point_state[3] = float(point_min_max >> 16) / minmax_scale;
   }
 
+  phases.Mark(5);
   Geometry geometry;
   if (call.tessellation ? !PrepareTessellation(device, call, geometry, sc.tessellation)
                         : !PrepareGeometry(device, call, geometry)) {
@@ -4562,7 +5208,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // The host draws the vertex range in use from vertex 0 (indices rebased to
   // it in PrepareGeometry); the guest's r0.x is the vertex index itself.
   if (!call.tessellation)
-    sc.tessellation[3] = geometry.first_vertex;
+    sc.tessellation[3] = VertexBasePushOn() ? 0u : geometry.first_vertex;  // Switch 2: renut_vertex_base_push
   GpuStreams gpu_streams;
   if (!ConvertExportedStreamsLocked(s, device, call, *vs, shader_strides, *declaration, geometry,
                                     gpu_streams)) {
@@ -4578,6 +5224,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }();
     g_dump_fetch = want && vs->hash == want;
   }
+  phases.Mark(6);
   UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
   if (g_dump_fetch) {
     static uint32_t logged = 0;
@@ -4639,7 +5286,22 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #endif
   } else {
     vs_alloc = UploadFloatConstants(vs_constants, vs_used, g_bound.vs_constants, vs->entry);
+    const FloatUploadOutcome vs_outcome = g_float_outcome;
     ps_alloc = UploadFloatConstants(ps_constants, ps_used, g_bound.ps_constants, ps ? ps->entry : nullptr);
+    if (DrawCountsOn()) {  // Switch 2: renut_diag_draw_counts
+      const FloatUploadOutcome outcomes[2] = {vs_outcome, g_float_outcome};
+      const uint64_t hashes[2] = {vs->hash, ps ? ps->hash : 0};
+      for (int st = 0; st < (ps ? 2 : 1); ++st) {
+        ++g_counts.fl_calls[st];
+        ++g_counts.fl_why[st][outcomes[st].why];
+        g_counts.fl_bytes[st] += outcomes[st].bytes;
+        g_counts.fl_full[st] += outcomes[st].bytes >= 4096;
+        ShaderUploads &u = g_shader_uploads[st][hashes[st]];
+        ++u.draws;
+        u.uploads += outcomes[st].why != 0;
+        u.bytes += outcomes[st].bytes;
+      }
+    }
     // banjo-nx (2026-10-19): and the other way round: the uploads cleared the dirty masks the pushed models track.
     g_bound.pushed_vs.replay = 0;
     g_bound.pushed_ps.replay = 0;
@@ -4684,7 +5346,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       std::memcmp(&g_bound.shared_bytes, &sc, sizeof(sc)) == 0) {
     sc_alloc = g_bound.shared_alloc;  // banjo-nx: the same bytes are in this list's last upload
     banjo::renut_gpu::CountSharedConstants(true);
+    if (DrawCountsOn())
+      ++g_counts.sh_reused;
   } else {
+    if (DrawCountsOn()) {  // Switch 2: renut_diag_draw_counts, the lines that differ from the last upload
+      ++g_counts.sh_uploads;
+      if (!g_bound.shared_valid) {
+        ++g_counts.sh_first;
+      } else {
+        const u8 *a = reinterpret_cast<const u8 *>(&sc), *b = reinterpret_cast<const u8 *>(&g_bound.shared_bytes);
+        for (size_t line = 0; line * 64 < sizeof(sc) && line < 22; ++line)
+          g_counts.sh_lines[line] +=
+              std::memcmp(a + line * 64, b + line * 64, std::min<size_t>(64, sizeof(sc) - line * 64)) != 0;
+      }
+    }
     sc_alloc = Video::UploadsLocked().Upload(&sc, sizeof(sc), 256);
     if (sc_alloc) {
       g_bound.shared_alloc = sc_alloc;
@@ -4696,6 +5371,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (!fetch_alloc || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
     return false;
 
+  phases.Mark(7);
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): a chain draw takes the previous draw's key when nothing MakeKey reads
   // changed: the device's bool constants and render state packets (bytes 10112-10599: VertexShaderB / PixelShaderB,
   // the clip planes, the destination, window, values and control packets), the shaders' cache entries, the
@@ -4790,6 +5466,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   };
   static PipelineReuse preuse;
   plume::RenderPipeline *pipeline = nullptr;
+  bool pipeline_reused_now = false;  // Switch 2: renut_diag_draw_counts
   // The prebuild epoch read once, before the test and the lookup (found by banjo-nx's verify run): a prebuild worker
   // finishing a specialised pipeline between this draw's lookup (which returned the generic one) and a later read
   // would put its bump into the stored epoch, and the next draw would reuse the generic pipeline.
@@ -4797,6 +5474,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
       preuse.epoch == prebuild_epoch) {
     pipeline = preuse.pipeline;
+    pipeline_reused_now = true;
     if (reuse_verify) {
       plume::RenderPipeline *made = GetPipelineLocked(key, {host_vs, host_ps, &declaration->layout});
       if (made != pipeline) {
@@ -4815,6 +5493,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 4096) && targets.depth)
     MgrDepthProbe(vs->hash, key.depth_control, targets.depth, targets.color_count ? targets.colors[0] : nullptr);
 #endif
+  phases.Mark(8);
   if (!pipeline || !BindTargets(targets))
     return false;
   if ((REXCVAR_GET(mgr_renut_diag_raster_override) & 8192) && !key.color_mask && vs->hash == 0x5E06916125D5D16Eull)
@@ -4855,6 +5534,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 3);
     cmd->setGraphicsDescriptorSet(s.texture_set.get(), 4);
     g_bound.layout = true;
+    g_bound.vertex_base_valid = false;  // Switch 2: renut_vertex_base_push, pushed again in this layout
     g_bound.pipeline = nullptr;
     std::fill(std::begin(g_bound.root_set), std::end(g_bound.root_set), false);
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);
@@ -4887,9 +5567,19 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (UsesVulkanBindings()) {  // banjo-nx: and deko3d
     // banjo-nx (banjo_renut_push_point_only): with the constants in uniform buffers only point_sprite_gs reads the
     // push constant, so the other draws do not push it (NVK: a root-table upload a draw less).
+    // Switch 2 (renut_vertex_base_push): the shaders add PushConstants::VertexBase to the vertex index, so it is
+    // always pushed: this draw's base with the cvar (0 for tessellated draws), else 0.
+    const uint32_t vertex_base = VertexBasePushOn() && !call.tessellation ? geometry.first_vertex : 0u;
     if (key.point_sprite || !banjo::renut_gpu::PushPointOnly()) {
-      const DrawPushConstants push{vs_alloc.gpu_address, ps_alloc.gpu_address, sc_alloc.gpu_address};
+      const DrawPushConstants push{vs_alloc.gpu_address, ps_alloc.gpu_address, sc_alloc.gpu_address, vertex_base, 0};
       cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+      g_bound.vertex_base = vertex_base;
+      g_bound.vertex_base_valid = true;
+    } else if (!g_bound.vertex_base_valid || g_bound.vertex_base != vertex_base) {
+      cmd->setGraphicsPushConstants(0, &vertex_base, uint32_t(offsetof(DrawPushConstants, vertex_base)),
+                                    sizeof(vertex_base));
+      g_bound.vertex_base = vertex_base;
+      g_bound.vertex_base_valid = true;
     }
     // banjo-nx: what the guest shaders read.
     if (pushed) {
@@ -4912,9 +5602,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_bound.shared_words_set = false;
       }
 #endif
-      BindConstantSet(cmd, kVertexConstantsSet, vs_alloc.float_constants_set, vs_alloc.ref.offset);
-      BindConstantSet(cmd, kPixelConstantsSet, ps_alloc.float_constants_set, ps_alloc.ref.offset);
-      BindConstantSet(cmd, kSharedConstantsSet, sc_alloc.shared_constants_set, sc_alloc.ref.offset);
+      static_assert(kPixelConstantsSet == kVertexConstantsSet + 1 && kSharedConstantsSet == kVertexConstantsSet + 2);
+      plume::RenderDescriptorSet *const sets[3] = {vs_alloc.float_constants_set, ps_alloc.float_constants_set,
+                                                   sc_alloc.shared_constants_set};
+      const uint64_t offsets[3] = {vs_alloc.ref.offset, ps_alloc.ref.offset, sc_alloc.ref.offset};
+      BindConstantSets(cmd, sets, offsets);
     }
   } else {
     SetRootDescriptor(cmd, vs_alloc.ref, kDrawRootVertexConstants);
@@ -4924,10 +5616,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     SetRootDescriptor(cmd, plume::RenderBufferReference(memexport), kDrawRootMemExport);
   }
 
+  phases.Mark(9);
   if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
                    declaration->layout_hash, geometry, gpu_streams)) {
     return false;
   }
+  phases.Mark(10);
   if (gpu_profile::Timed()) {
     // banjo-nx (package 28b): the GPU profile's draws a frame, and with banjo_renut_diag_gpu_shaders its label.
     // banjo-nx (2026-10-19, render-thread proposal 7): only in the frames the profile times.
@@ -4936,6 +5630,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (banjo::renut_gpu::DiagGpuShadersOn())
       gpu_profile::Mark(s, label);
     gpu_profile::CountDraw(s, label);
+  }
+  static const bool pass_census = REXCVAR_GET(renut_diag_pass_census);
+  if (pass_census) {
+    u32 ib_va = 0, ib_addr = 0;
+    if (call.indexed && !call.up_indices) {
+      ib_va = device.U32(d3d::kDeviceOffsetIndexBuffer);
+      if (const auto *ib = GuestPtr<const d3d::IndexBuffer>(ib_va))
+        ib_addr = ib->Address;
+    }
+    PassCensus(targets, vs, ps, call, ib_va, ib_addr, device.U32(0x2934));  // + RB_DEPTHCONTROL (d3d_native.h)
   }
   // sa2-nx (2026-10-20, sa2_renut_lean_diagnostics): the draw log's check once, not a call per draw.
   static const bool draw_log = !REXCVAR_GET(sa2_renut_lean_diagnostics) ||
@@ -4998,9 +5702,89 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   } else {
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
   }
+  if (banjo::renut_gpu::ResolveTraceOn()) {
+    uint32_t trace_key = key.depth_control & 0x77;
+    for (u32 i = 0; i < key.color_count; ++i)
+      if ((key.color_mask >> (4 * i)) & 0xF)
+        trace_key |= 0x100;
+    if (ps)
+      trace_key |= 0x200;
+    auto &k = g_trace_kinds[trace_key];
+    ++k.draws;
+    k.indices += geometry.indexed ? geometry.index_count : geometry.vertex_count;
+  }
+  // Switch 2 (2026-12-16, renut_cost_probe = 8): in the A/B's off half, a depth-only draw (no colour channel written,
+  // no stencil, no memexport) is drawn a second time with nothing changed in between: the same depth again, the
+  // same image. Its GPU cost over the doubled draws is a draw's own cost, without any state change.
+  // renut_cost_probe = 9: the second draw is its first primitive only (3 indices or vertices: part of the same
+  // geometry, the same image), so its cost is the draw's fixed cost, without the vertex and pixel work.
+  if (const int doubled = banjo::renut_gpu::record::CostProbeDoubleDraws();
+      doubled && !export_count && !(key.depth_control & 1)) {
+    bool colour = false;
+    for (u32 i = 0; i < key.color_count; ++i)
+      colour |= ((key.color_mask >> (4 * i)) & 0xF) != 0;
+    if (!colour) {
+      const uint32_t indices = doubled == 2 ? std::min<uint32_t>(geometry.index_count, 3) : geometry.index_count;
+      const uint32_t vertices = doubled == 2 ? std::min<uint32_t>(geometry.vertex_count, 3) : geometry.vertex_count;
+      // renut_cost_probe = 11's other half (3): the whole draw again under an empty scissor: its vertices are
+      // shaded, no pixel is drawn. Then the draw's own scissor again.
+      const uint32_t rects = std::max(g_bound.viewport_count, 1u);
+      if (doubled >= 3) {
+        const plume::RenderRect none[d3d::kMaxRenderTargets] = {};
+        cmd->setScissors(none, rects);
+      }
+      // renut_cost_probe = 12 (4: every index 0, 5: each vertex of the range once); a draw that is not indexed, or is
+      // tessellated, as 3.
+      const bool split = geometry.indexed && !geometry.per_instance && geometry.instance_count == 1;
+      if (doubled == 4 && split && geometry.index_view.size <= kProbeZeroBytes && ProbeZeroIndices()) {
+        plume::RenderIndexBufferView zeros = geometry.index_view;
+        zeros.buffer = plume::RenderBufferReference(ProbeZeroIndices());
+        SetIndexBuffer(cmd, zeros);
+        cmd->drawIndexedInstanced(indices, 1, 0, 0, 0);
+      } else if (doubled == 5 && split && geometry.vertex_range) {
+        cmd->drawInstanced(geometry.vertex_range, 1, 0, 0);
+      } else if (geometry.indexed) {
+        cmd->drawIndexedInstanced(indices, geometry.instance_count, 0, 0, 0);
+      } else {
+        cmd->drawInstanced(vertices, geometry.instance_count, 0, 0);
+      }
+      if (doubled >= 3) {
+        const plume::RenderRect &r = g_bound.scissor;
+        const plume::RenderRect again[d3d::kMaxRenderTargets] = {r, r, r, r};
+        cmd->setScissors(again, rects);
+      }
+      banjo::renut_gpu::record::CostProbeNoteDoubled(
+          geometry.indexed ? indices : vertices, vs->hash, geometry.vertex_range, call.primitive == kTriangleStrip,
+          geometry.indexed && geometry.index_view.format == plume::RenderFormat::R32_UINT);
+    }
+  }
   if (export_count) {
     FinishMemExportLocked(s, exports, export_count, export_offsets);
     g_bound.framebuffer = nullptr;  // the copies end any render pass
+  }
+  phases.Mark(11);
+  if (DrawCountsOn()) {  // Switch 2: renut_diag_draw_counts
+    DrawCounts &c = g_counts;
+    ++c.draws;
+    if (fetch_mask) {
+      ++c.fetch_draws;
+      c.fetch_bytes += sc.vertex_fetch_bytes;
+    }
+    c.tex_reused += textures_reused;
+    c.tex_slots += std::popcount(texture_mask);
+    c.targets_reused += targets_reused;
+    c.viewport_reused += viewport_reused;
+    c.key_reused += reused;
+    c.pipeline_reused += pipeline_reused_now;
+    if (geometry.indexed) {
+      ++c.indexed;
+      c.indices += geometry.index_count;
+    } else {
+      c.vertices += geometry.vertex_count;
+    }
+    c.instanced += geometry.instance_count > 1;
+    c.exports += export_count != 0;
+    c.depth_only += !key.color_mask;
   }
   return true;
 }
@@ -5049,6 +5833,7 @@ void ForgetVertexDeclarationLocked(u32 declaration_va) {
 
 void AdvanceStreamCacheFrameLocked() {
   banjo::renut_gpu::ResolveTraceFrameStart();
+  ReportDrawPhases();  // Switch 2: renut_diag_draw_phases
   // banjo-nx (2026-10-19): banjo_renut_store_cards_verify's diagnostics, every 10 s.
   if (banjo::renut_gpu::StoreCardsVerifyOn()) {
     static auto last = std::chrono::steady_clock::now();
@@ -5127,8 +5912,36 @@ void AdvanceStreamCacheFrameLocked() {
   }
   stale_indices.clear();
 
-  if (++g_stream_cache_frame % 60)
+  ++g_stream_cache_frame;
+  // Switch 2 (2026-12-16, renut_stream_sweep_spread): a slice every frame (cache_sweep.h), not all of it every 60.
+  static const bool spread = REXCVAR_GET(renut_stream_sweep_spread);
+  if (spread) {
+    static size_t stream_cursor = 0, index_cursor = 0;
+    if (g_stream_cache.bucket_count() < kSweepStreamBuckets) {
+      // Once: growing to this size in play would rehash every entry in one frame.
+      g_stream_cache.reserve(kSweepStreamBuckets);
+      g_index_cache.reserve(kSweepStreamBuckets / 4);
+    }
+    const uint64_t idle = banjo::renut_gpu::StreamCacheIdleFrames(kStreamCacheIdleFrames);
+    const auto expired = [idle](const auto &entry) {
+      const auto &c = entry.second;
+      // One with no copy, never dropped, only knows how many times in a row its bytes held: nothing once unused.
+      const bool bare = !c.copy && !c.dynamic && !c.drops;
+      return g_stream_cache_frame - c.last_used >= (bare ? std::min(idle, kBareEntryIdleFrames) : idle);
+    };
+    SweepSlice(g_stream_cache, stream_cursor, expired, [](auto &entry) {
+      g_stream_memo.Forget(entry);
+      DropCachedCopy(entry.second);
+    });
+    SweepSlice(g_index_cache, index_cursor, expired, [](auto &entry) {
+      g_index_memo.Forget(entry);
+      DropCachedIndices(entry.second);
+    });
     return;
+  }
+  if (g_stream_cache_frame % 60)
+    return;
+  render_thread::StageMark("streams verified");
   // The memos may hold entries about to go.
   g_stream_memo.Clear();
   g_index_memo.Clear();
@@ -5698,6 +6511,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
   if (banjo::renut_gpu::ResolveTraceOn() && surface) {
+    TraceDrawKinds();
     const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
     RGPU_INFO("[trace] resolve {} {:08X} ({}x{} fmt {} samples {}) -> texture {:08X} at ({},{}) level {} slice {}, "
               "rect ({},{})-({},{}), flags {:X} ({}{})",
@@ -5820,7 +6634,13 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
           cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
                                     &rect);
+#if defined(__SWITCH2__)
+        // Switch 2 (2026-12-14): drawn on OunceVK too. Copies cost 5.6 ms a frame in an almost empty menu (GPU
+        // profile, 561 MHz handheld): each one waits for the 3D engine to go idle, as on deko3d.
+        } else if (banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+#else
         } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+#endif
                    DrawResolveCopy(surface, dest, rect, host_x, host_y)) {
           // banjo-nx (2026-10-18): drawn, not copied (deko3d).
         } else {

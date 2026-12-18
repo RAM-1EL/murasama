@@ -66,3 +66,8 @@ __pycache__/
 /upstream/
 /pgo/
 /docs/
+
+# Switch 2 port: DXC binaries (renderbag/dxc-bin, cloned into out/dxc-bin), linked here
+/app/thirdparty/reblue-XenosRecomp/thirdparty/dxc-bin/bin
+/app/thirdparty/reblue-XenosRecomp/thirdparty/dxc-bin/lib
+/pgo-streams/

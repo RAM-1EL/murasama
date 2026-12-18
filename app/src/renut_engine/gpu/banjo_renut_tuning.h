@@ -200,6 +200,10 @@ inline bool HalfPixelOffsetOn() { return Latch().half_pixel_offset; }
 // (DrawsWithoutPixelShader in render/draw.cpp). In-run A/B target 11. Counted for the [renut] report.
 inline bool DepthOnlyOn() { return Latch().depth_only && g_ab_off.load(std::memory_order_relaxed) != 11; }
 void CountDepthOnly();
+// Switch 2 (2026-12-14): why a depth-target draw kept its pixel shader (banjo_gpu_depth_only), for the 10 s line:
+// 0 no depth target, shader entry or key off; 1 colour mask; 2 kills pixels; 3 writes depth; 4 memexport; 5 alpha
+// test; 6 alpha to coverage.
+void CountDepthOnlyReject(int reason);
 // banjo_gpu_output_trim under Renut's renderer (package 28; Vulkan): the colour channels a pipeline never uses are 0
 // from the pixel shader's exits on (OutputTrimMask in render/pipeline.cpp, banjoTrim in shader_common.h). A/B 12.
 inline bool OutputTrimOn() { return Latch().output_trim && g_ab_off.load(std::memory_order_relaxed) != 12; }

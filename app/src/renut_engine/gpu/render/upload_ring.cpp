@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/upload_ring.cpp
  */
+#include "renut_engine/gpu/banjo_renut_record.h"  // Switch 2: LogBufferMemory
 #include "renut_engine/gpu/render/upload_ring.h"
 
 #include <algorithm>
@@ -37,6 +38,7 @@ bool UploadRing::AddChunk(uint64_t min_size) {
     RGPU_ERROR("Upload ring '{}': createBuffer({} bytes) failed", name_, size);
     return false;
   }
+  banjo::renut_gpu::record::LogBufferMemory(buffer.get(), fmt::format("upload ring '{}'", name_).c_str());
   void *mapped = buffer->map();
   if (!mapped) {
     RGPU_ERROR("Upload ring '{}': map failed", name_);
@@ -72,6 +74,7 @@ bool UploadRing::AddChunk(uint64_t min_size) {
 }
 
 void UploadRing::Reset() {
+  ++generation_;
   window_chunks_ = std::max(window_chunks_, current_ + 1);
   // banjo-nx: banjo_renut_memory_policy's trim interval (kTrimResets without it).
   if (++window_resets_ >= banjo::renut_gpu::UploadTrimResets(kTrimResets, kFramesInFlight)) {

@@ -39,6 +39,7 @@ set(REXUI_OVERLAY_SOURCES
     overlay/console_overlay.cpp
     overlay/console_commands.cpp
     overlay/settings_overlay.cpp
+    overlay/perf_hud.cpp
 )
 
 # Vulkan UI backend

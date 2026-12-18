@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <plume_render_interface.h>
 
@@ -55,6 +56,31 @@ REXCVAR_DEFINE_DOUBLE(banjo_renut_diag_show_gamma, 1.0, "Banjo/Renut",
 REXCVAR_DEFINE_BOOL(sa2_renut_gamma_ramp, true, "SA2/Renderer",
                     "Renut's renderer: apply the game's display gamma ramp at scan-out, as the Xbox 360's display "
                     "controller, the emulated GPU and the native renderer do (off: the frame as rendered, lighter)");
+
+#if defined(__SWITCH2__)
+#include "host_shaders/present_easu_ps.spirv.h"
+#include "host_shaders/present_rcas_ps.spirv.h"
+#include "host_shaders/present_easu_h_ps.spirv.h"
+#include "host_shaders/present_rcas_h_ps.spirv.h"
+#include "host_shaders/present_rcas_lite_h_ps.spirv.h"
+// Switch 2 (2026-12-14): AMD FidelityFX FSR 1 at scan-out, when the frame is smaller than what it fills on the output
+// (a 720p render on the 1080p output): EASU to a target of that size, then RCAS (sharpening) to the swapchain.
+REXCVAR_DEFINE_BOOL(renut_fsr, true, "Nuts&Bolts/Graphics",
+                    "Switch 2: upscale the frame to the output with AMD FSR 1 (EASU + RCAS) instead of a bilinear "
+                    "scale, when it is rendered below the output's resolution");
+REXCVAR_DEFINE_DOUBLE(renut_fsr_sharpness, 0.25, "Nuts&Bolts/Graphics",
+                      "Switch 2: FSR 1's sharpening (RCAS), in stops: 0 is the sharpest, 2 hardly sharpens")
+    .range(0.0, 2.0);
+REXCVAR_DEFINE_BOOL(renut_fsr_fp16, true, "Nuts&Bolts/Graphics",
+                    "Switch 2: FSR 1 in half precision (FsrEasuH / FsrRcasH: twice the arithmetic rate on the GPU) when "
+                    "the device has shaderFloat16 and shaderInt16; false: full precision")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_fsr_light, false, "Nuts&Bolts/Graphics",
+                    "Switch 2: a lighter FSR: RCAS sharpening straight on the bilinear upscale, in one pass, instead of "
+                    "EASU then RCAS (needs renut_fsr_fp16 and the device's shaderFloat16; else the full FSR)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static_assert(renut::gpu::kLinearClampSamplerSlot == 0, "present_rcas_lite_h_ps samples with slot 0");
+#endif
 
 REXCVAR_DEFINE_BOOL(renut_vsync, true, "Nuts&Bolts/Graphics",
                     "Show each frame at the display's refresh: no tearing, and the game runs at "
@@ -270,7 +296,232 @@ struct FrameCapture {
 FrameCapture g_capture;
 
 // The present pipeline's format (kSwapChainFormat in video.cpp).
+#if defined(__SWITCH2__)
+constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+#else
 constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+#endif
+
+#if defined(__SWITCH2__)
+// FSR 1's two pipelines and its intermediate target, made on first use. A target given up (the output's size changed:
+// docked <-> handheld) is kept until the frames that may still read it are done.
+struct FsrState {
+  bool tried = false;
+  std::unique_ptr<plume::RenderShader> easu_ps, rcas_ps, lite_ps;
+  std::unique_ptr<plume::RenderPipeline> easu, rcas, lite;  // lite: renut_fsr_light (Switch 2, 2026-12-14)
+  struct Target {
+    std::unique_ptr<plume::RenderTexture> texture;
+    std::unique_ptr<plume::RenderTextureView> view;
+    std::unique_ptr<plume::RenderFramebuffer> framebuffer;
+    uint32_t slot = kInvalidDescriptor;
+    uint32_t width = 0, height = 0;
+    uint64_t retired_at = 0;
+  } target;
+  std::vector<Target> retired;
+  uint64_t presents = 0;
+  bool logged = false;
+};
+FsrState g_fsr;
+
+bool BuildFsrPipelines(VideoState &s) {
+  FsrState &f = g_fsr;
+  if (f.tried)
+    return f.easu && f.rcas;
+  f.tried = true;
+  // Switch 2 (2026-12-14, renut_fsr_fp16): the half-precision shaders when the device has the features.
+  const bool fp16 = REXCVAR_GET(renut_fsr_fp16) && plume::VulkanShaderFloat16();
+  if (fp16) {
+    f.easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_easu_h_ps), "present_easu_h_ps");
+    f.rcas_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_rcas_h_ps), "present_rcas_h_ps");
+  } else {
+    f.easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_easu_ps), "present_easu_ps");
+    f.rcas_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_rcas_ps), "present_rcas_ps");
+  }
+  RGPU_INFO("[renut] FSR 1 in {} precision (renut_fsr_fp16 {}, device shaderFloat16 {})", fp16 ? "half" : "full",
+            REXCVAR_GET(renut_fsr_fp16) ? "on" : "off", plume::VulkanShaderFloat16() ? "yes" : "no");
+  if (fp16 && REXCVAR_GET(renut_fsr_light))
+    f.lite_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_rcas_lite_h_ps), "present_rcas_lite_h_ps");
+  if (!f.easu_ps || !f.rcas_ps || !s.present_vs) {
+    RGPU_ERROR("FSR 1: its shaders could not be made; the bilinear scan-out stays");
+    return false;
+  }
+  plume::RenderGraphicsPipelineDesc desc;
+  desc.pipelineLayout = s.utility_layout.get();
+  desc.vertexShader = s.present_vs.get();
+  desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+  desc.cullMode = plume::RenderCullMode::NONE;
+  desc.renderTargetCount = 1;
+  desc.renderTargetFormat[0] = kCaptureFormat;
+  desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+  desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+  desc.pixelShader = f.easu_ps.get();
+  f.easu = s.device->createGraphicsPipeline(desc);
+  desc.pixelShader = f.rcas_ps.get();
+  f.rcas = s.device->createGraphicsPipeline(desc);
+  if (f.lite_ps) {
+    desc.pixelShader = f.lite_ps.get();
+    f.lite = s.device->createGraphicsPipeline(desc);
+  }
+  RGPU_INFO("[renut] FSR 1 {}", f.lite ? "light: RCAS on the bilinear upscale, one pass (renut_fsr_light)"
+                                        : "full: EASU then RCAS");
+  if (!f.easu || !f.rcas) {
+    RGPU_ERROR("FSR 1: its pipelines could not be made; the bilinear scan-out stays");
+    f.easu.reset();
+    f.rcas.reset();
+    return false;
+  }
+  return true;
+}
+
+void ReleaseFsrTarget(FsrState::Target &t) {
+  t.framebuffer.reset();
+  t.view.reset();
+  t.texture.reset();
+  if (t.slot != kInvalidDescriptor)
+    Video::FreeTextureSlotLocked(t.slot);
+  t.slot = kInvalidDescriptor;
+}
+
+bool EnsureFsrTarget(VideoState &s, uint32_t w, uint32_t h) {
+  FsrState &f = g_fsr;
+  if (f.target.texture && f.target.width == w && f.target.height == h)
+    return true;
+  if (f.target.texture) {
+    f.target.retired_at = f.presents;
+    f.retired.push_back(std::move(f.target));
+    f.target = {};
+  }
+  FsrState::Target t;
+  plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(w, h, 1, kCaptureFormat);
+  desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
+  t.texture = s.device->createTexture(desc);
+  if (!t.texture)
+    return false;
+  t.texture->setName("renut FSR 1 target");
+  t.view = t.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kCaptureFormat));
+  const plume::RenderTexture *attachment = t.texture.get();
+  t.framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(&attachment, 1));
+  t.slot = Video::AllocateTextureSlotLocked();
+  if (!t.view || !t.framebuffer || t.slot == kInvalidDescriptor) {
+    ReleaseFsrTarget(t);
+    return false;
+  }
+  Video::SetTextureSlotLocked(t.slot, t.texture.get(), t.view.get());
+  t.width = w;
+  t.height = h;
+  f.target = std::move(t);
+  RGPU_INFO("FSR 1: the frame upscaled to {}x{} (EASU + RCAS, sharpness {:.2f} stops)", w, h,
+            REXCVAR_GET(renut_fsr_sharpness));
+  return true;
+}
+
+// Called before the swapchain's framebuffer is set: EASU into the target. False: the plain scan-out instead.
+bool RecordFsrEasu(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
+  FsrState &f = g_fsr;
+  ++f.presents;
+  while (!f.retired.empty() && f.presents > f.retired.front().retired_at + 2 * kFramesInFlight + 2) {
+    ReleaseFsrTarget(f.retired.front());
+    f.retired.erase(f.retired.begin());
+  }
+  if (!REXCVAR_GET(renut_fsr) || image.gamma > 0.0f)  // not on banjo_renut_diag_show_texture's texture
+    return false;
+  const uint32_t src_w = image.source_width ? image.source_width : image.width;
+  const uint32_t src_h = image.source_height ? image.source_height : image.height;
+  const FrameFit fit = FitFrame(out_w, out_h, src_w, src_h);
+  const uint32_t w = uint32_t(fit.viewport.width + 0.5f), h = uint32_t(fit.viewport.height + 0.5f);
+  // Only an upscale, and FSR 1 is made for up to 4x per side.
+  if (!w || !h || float(src_w) * fit.visible[0] >= float(w) || float(src_h) * fit.visible[1] >= float(h) ||
+      float(w) > 4.0f * float(src_w) || float(h) > 4.0f * float(src_h))
+    return false;
+  if (!BuildFsrPipelines(s))
+    return false;
+  plume::RenderCommandList *cmd = s.command_list;
+  // Switch 2 (renut_fsr_light): no EASU target; the frame only has to be readable by RecordFsrRcas's pass.
+  if (f.lite) {
+    if (image.layout && *image.layout != plume::RenderTextureLayout::SHADER_READ) {
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                    plume::RenderTextureBarrier(image.texture, plume::RenderTextureLayout::SHADER_READ));
+      *image.layout = plume::RenderTextureLayout::SHADER_READ;
+    }
+    return true;
+  }
+  if (!EnsureFsrTarget(s, w, h))
+    return false;
+  if (image.layout && *image.layout != plume::RenderTextureLayout::SHADER_READ) {
+    cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                  plume::RenderTextureBarrier(image.texture, plume::RenderTextureLayout::SHADER_READ));
+    *image.layout = plume::RenderTextureLayout::SHADER_READ;
+  }
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(f.target.texture.get(), plume::RenderTextureLayout::COLOR_WRITE));
+  cmd->setFramebuffer(f.target.framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(w), float(h)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(f.easu.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  const float frame_u = image.width ? float(src_w) / float(image.width) : 1.0f;
+  const float frame_v = image.height ? float(src_h) / float(image.height) : 1.0f;
+  push.scale[0] = frame_u * fit.visible[0];
+  push.scale[1] = frame_v * fit.visible[1];
+  push.translate[0] = frame_u * (1.0f - fit.visible[0]) * 0.5f;
+  push.translate[1] = frame_v * (1.0f - fit.visible[1]) * 0.5f;
+  push.texture_index = image.descriptor;
+  push.sampler_index = kLinearClampSamplerSlot;
+  push.param0 = 1.0f;
+  push.param1 = 0.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  cmd->setFramebuffer(nullptr);
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(f.target.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+  if (!f.logged) {
+    f.logged = true;
+    RGPU_INFO("FSR 1: {}x{} frame -> {}x{} on a {}x{} output", src_w, src_h, w, h, out_w, out_h);
+  }
+  return true;
+}
+
+// On the swapchain's framebuffer, in place of RecordScanOut: RCAS from the target, then the gamma ramp and gamma.
+void RecordFsrRcas(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
+  FsrState &f = g_fsr;
+  const uint32_t src_w = image.source_width ? image.source_width : image.width;
+  const uint32_t src_h = image.source_height ? image.source_height : image.height;
+  const plume::RenderViewport vp = FitFrame(out_w, out_h, src_w, src_h).viewport;
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->setViewports(vp);
+  cmd->setScissors(plume::RenderRect(int32_t(vp.x), int32_t(vp.y), int32_t(vp.x + vp.width),
+                                     int32_t(vp.y + vp.height)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(f.lite ? f.lite.get() : f.rcas.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  if (f.lite) {
+    // Switch 2 (renut_fsr_light): straight from the frame, mapped as EASU maps it (RecordFsrEasu).
+    const FrameFit fit = FitFrame(out_w, out_h, src_w, src_h);
+    const float frame_u = image.width ? float(src_w) / float(image.width) : 1.0f;
+    const float frame_v = image.height ? float(src_h) / float(image.height) : 1.0f;
+    push.scale[0] = frame_u * fit.visible[0];
+    push.scale[1] = frame_v * fit.visible[1];
+    push.translate[0] = frame_u * (1.0f - fit.visible[0]) * 0.5f;
+    push.translate[1] = frame_v * (1.0f - fit.visible[1]) * 0.5f;
+    push.texture_index = image.descriptor;
+  } else {
+    push.scale[0] = push.scale[1] = 1.0f;
+    push.texture_index = f.target.slot;
+  }
+  push.sampler_index = uint32_t(std::clamp(REXCVAR_GET(renut_fsr_sharpness), 0.0, 2.0) * 1000.0 + 0.5);
+  push.param0 = s.output_gamma;
+  const uint32_t ramp_slot =
+      g_gamma.uploaded && g_gamma.slot != kInvalidDescriptor && REXCVAR_GET(sa2_renut_gamma_ramp) ? g_gamma.slot : 0u;
+  push.param1 = std::bit_cast<float>(ramp_slot);
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+}
+#endif
 
 bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawImage &out) {
   const uint32_t w = image.source_width ? image.source_width : image.width;
@@ -440,7 +691,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     render_thread::WaitScope wait;
     return s.swap_chain->acquireTexture(acquire, &image_index);
   };
-  if (!acquire_image()) {
+  render_thread::StageMark("before the back buffer");
+  const bool acquired = acquire_image();
+  render_thread::StageMark("back buffer wait");
+  if (!acquired) {
     RebuildSwapChain(s);
     acquire = s.acquire_semaphores[s.frame].get();
     if (s.swap_framebuffers.empty() || !acquire_image()) {
@@ -460,10 +714,13 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   const uint32_t out_w = s.swap_chain->getWidth();
   const uint32_t out_h = s.swap_chain->getHeight();
 
+  const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
+#if defined(__SWITCH2__)
+  const bool fsr = scan_out && RecordFsrEasu(s, *image, out_w, out_h);
+#endif
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
   cmd->setFramebuffer(back_fb);
-  const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
   // Letterbox bars (and the whole output when there is no guest image). banjo-nx (2026-10-19, GPU): not when the
   // frame covers the whole output, where the scan-out writes every pixel the clear would.
   bool covers = false;
@@ -476,6 +733,11 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (!covers)
     cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
+#if defined(__SWITCH2__)
+  if (fsr)
+    RecordFsrRcas(s, *image, out_w, out_h);
+  else
+#endif
   if (scan_out)
     RecordScanOut(s, *image, out_w, out_h);
 
@@ -499,6 +761,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     render_thread::WaitScope wait;
     presented = s.swap_chain->present(image_index, waits, 1);
   }
+  render_thread::StageMark("vkQueuePresent");
   if (!presented)
     s.resize_requested.store(true, std::memory_order_release);
 }

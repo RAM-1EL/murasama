@@ -107,8 +107,87 @@ static void RexSwitchExitHook(void) {
  * SDK, which can also die. The SD is already mounted: __appInit runs before the
  * constructors.
  */
+#if defined(__SWITCH2__)
+/* Switch 2 port: see rex/ui/switch_boot_mark.h. <NRO folder>/boot.txt, rewritten at each launch. */
+static char g_boot_path[FS_MAX_PATH] = "sdmc:/switch/mgr_boot.txt";
+static u64 g_boot_start = 0;
+static int g_boot_lines = 0;
+/* Step mode: <NRO folder>/stop.txt holding a step number N makes the program leave by itself, back to the homebrew
+   menu, right after writing step N, so the startup can be walked one step at a time without ever having to close
+   a hung program from HOME. Only main-thread steps stop (the others are noted); 0 or no file: off. */
+static int g_boot_stop_at = 0;
+
+void RexBootMark(const char* step) {
+    if (g_boot_lines > 400) return;
+    const int number = ++g_boot_lines;
+    FILE* f = fopen(g_boot_path, number > 1 ? "a" : "w");
+    if (!f) return;
+    const u64 ticks = armGetSystemTick() - g_boot_start;
+    const bool main_thread = threadGetCurHandle() == envGetMainThreadHandle();
+    fprintf(f, "%3d  %8.3f s  %s%s\n", number, (double)ticks / (double)armGetSystemTickFreq(), step,
+            main_thread ? "" : "  (other thread)");
+    const bool stop = g_boot_stop_at > 0 && number >= g_boot_stop_at && main_thread;
+    if (stop) fprintf(f, "     stop.txt asked to stop at step %d: the application closes (HOME Menu)\n", g_boot_stop_at);
+    fclose(f);
+    if (stop) {
+        /* The whole process ends (see ExitProcess in windowed_app_main_switch.cpp): returning to hbloader in the
+           same process left the GPU session to the next launch, which then died starting the renderer. */
+        extern u32 __nx_applet_exit_mode;
+        extern void __libnx_exit(int rc) __attribute__((noreturn));
+        __nx_applet_exit_mode = 1;
+        __libnx_exit(0);
+    }
+}
+
+static void RexBootMarkInit(void) {
+    g_boot_start = armGetSystemTick();
+    if (__system_argc >= 1 && __system_argv && __system_argv[0]) {
+        const char* nro = __system_argv[0];
+        const char* bar = strrchr(nro, '/');
+        if (bar) {
+            const char* device = strchr(nro, ':') ? "" : "sdmc:";
+            snprintf(g_boot_path, sizeof(g_boot_path), "%s%.*sboot.txt", device, (int)(bar - nro + 1), nro);
+        }
+    }
+    /* The launch before's file is kept (boot_precedent.txt): after a crash at the start, the next launch erased it. */
+    {
+        char previous[FS_MAX_PATH + 16];
+        snprintf(previous, sizeof(previous), "%s", g_boot_path);
+        char* base = strrchr(previous, '/');
+        if (base) {
+            strcpy(base + 1, "boot_precedent.txt");
+            remove(previous);
+            rename(g_boot_path, previous);
+        }
+    }
+    char stop_path[FS_MAX_PATH];
+    snprintf(stop_path, sizeof(stop_path), "%s", g_boot_path);
+    char* name = strrchr(stop_path, '/');
+    if (name) {
+        strcpy(name + 1, "stop.txt");
+        FILE* stop = fopen(stop_path, "r");
+        if (stop) {
+            if (fscanf(stop, "%d", &g_boot_stop_at) != 1) g_boot_stop_at = 0;
+            fclose(stop);
+        }
+    }
+    char line[FS_MAX_PATH + 64];
+    snprintf(line, sizeof(line), "start (constructor 101), argc %d, argv[0] %s", __system_argc,
+             (__system_argc >= 1 && __system_argv && __system_argv[0]) ? __system_argv[0] : "(none)");
+    RexBootMark(line);
+}
+#endif
+
 __attribute__((constructor(101)))
 static void RexSwitchCrashHooksInit(void) {
+#if defined(__SWITCH2__)
+    RexBootMarkInit();
+#endif
     RexSwitchInitLogDir();
     atexit(RexSwitchExitHook);
+#if defined(__SWITCH2__)
+    char line[FS_MAX_PATH + 32];
+    snprintf(line, sizeof(line), "log folder %s", g_rex_log_dir);
+    RexBootMark(line);
+#endif
 }

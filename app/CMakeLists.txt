@@ -24,7 +24,7 @@ option(MGR_RENUT_RENDERER "Build the Direct3D-level reNut renderer (deko3d on Sw
 if(REXGLUE_PLATFORM_SWITCH AND NOT MGR_RENUT_RENDERER)
     message(FATAL_ERROR "This Switch product requires MGR_RENUT_RENDERER=ON")
 endif()
-if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_SWITCH_NO_NVK)
+if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_PLATFORM_SWITCH2 AND NOT REXGLUE_SWITCH_NO_NVK)
     message(FATAL_ERROR "This deko3d product requires REXGLUE_SWITCH_NO_NVK=ON")
 endif()
 
@@ -42,6 +42,13 @@ set(MGR_SOURCES
     mgr_src/mgr_missing_functions.cpp
     # Stage 4, milestone 2: the shader container dump (--mgr_dump_shaders=true) on CreateVertexShader / CreatePixelShader.
     mgr_src/mgr_shader_dump.cpp
+    mgr_src/mgr_object_census.cpp
+    mgr_src/mgr_collision_census.cpp
+    mgr_src/mgr_cut_census.cpp
+    mgr_src/mgr_shadow_census.cpp
+    mgr_src/mgr_native_utils.cpp
+    # Switch 2 (2026-12-15): PGO count streaming (empty unless MGR_PGO=generate).
+    src/sa2_pgo.cpp
 )
 # Diagnostic: counting hooks on every function of the Direct3D range (tools/mgr_d3d_census.py writes the source).
 option(MGR_D3D_CENSUS "Count the calls of every Direct3D-range function per frame (diagnostic build)" OFF)
@@ -172,6 +179,9 @@ if(MGR_RENUT_RENDERER)
     if(NOT MGR_NATIVE_RENDERER)
         target_sources(sa2 PRIVATE
             mgr_src/mgr_me_hooks.cpp
+            mgr_src/mgr_job_report.cpp
+            mgr_src/mgr_cut_steps.cpp
+            mgr_src/mgr_filter_once.cpp
             mgr_src/mgr_sa2_stubs.cpp
             src/sa2_capture.cpp
             src/profiler/sa2_thread_cycles_pc.cpp
@@ -200,6 +210,36 @@ if(REXGLUE_PLATFORM_SWITCH)
         endforeach()
         target_link_options(sa2 PRIVATE -flto=${MGR_SWITCH_LTO_JOBS} -flto-partition=balanced
             -fipa-pta -ffp-contract=off -fno-strict-aliasing)
+    endif()
+    # Switch 2 (2026-12-15): profile-guided optimisation, from the SA2 port (CMakeLists.sa2.txt, src/sa2_pgo.cpp):
+    #   MGR_PGO=generate  an instrumented NRO streaming its branch counts to pgo/ next to the NRO on the SD card
+    #                     (registered in a section: libgcov's exit-time files do not fit the console);
+    #   MGR_PGO=use       the counts merged on the PC (switch2/pgo_merge.sh), one .gcda per object in MGR_PGO_DIR,
+    #                     named by the object's path in the build folder (-fprofile-prefix-path).
+    # The same codegen output and flags for both: functions changed since keep no profile (-Wno-coverage-mismatch).
+    set(MGR_PGO "" CACHE STRING "Profile-guided optimisation of the Switch build: empty, generate or use")
+    set_property(CACHE MGR_PGO PROPERTY STRINGS "" generate use)
+    set(MGR_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Folder of the PGO profile (.gcda files)")
+    get_filename_component(_mgr_pgo_dir "${MGR_PGO_DIR}" ABSOLUTE)
+    if(MGR_PGO STREQUAL "generate")
+        set(_mgr_pgo "-fprofile-generate=${_mgr_pgo_dir}" "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+                     -fno-profile-values -fprofile-update=single -fprofile-info-section=gcov_info)
+        target_compile_definitions(sa2 PRIVATE SA2_PGO_GENERATE=1)
+    elseif(MGR_PGO STREQUAL "use")
+        if(NOT EXISTS "${MGR_PGO_DIR}")
+            message(FATAL_ERROR "MGR_PGO=use: no profile in ${MGR_PGO_DIR}")
+        endif()
+        set(_mgr_pgo "-fprofile-use=${_mgr_pgo_dir}" "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fprofile-correction
+                     -fno-profile-values -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch)
+    elseif(MGR_PGO)
+        message(FATAL_ERROR "MGR_PGO must be empty, generate or use (got ${MGR_PGO})")
+    endif()
+    if(MGR_PGO)
+        foreach(_mgr_pgo_target sa2_recomp sa2)
+            target_compile_options(${_mgr_pgo_target} PRIVATE ${_mgr_pgo})
+        endforeach()
+        target_link_options(sa2 PRIVATE ${_mgr_pgo})
+        message(STATUS "mgr: PGO ${MGR_PGO} (${_mgr_pgo_dir})")
     endif()
     option(MGR_SWITCH_HOT_ORDER "Group MGR hot functions from console samples" ON)
     if(MGR_SWITCH_HOT_ORDER)

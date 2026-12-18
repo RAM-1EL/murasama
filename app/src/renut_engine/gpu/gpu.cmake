@@ -93,6 +93,10 @@ function(renut_host_shader TARGET STEM PROFILE)
             if(PROFILE MATCHES "^vs")
                 list(APPEND format_args -fvk-invert-y)
             endif()
+            # Switch 2 (2026-12-14): the half-precision host shaders (<stem>_h_ps, shader model 6.2).
+            if(STEM MATCHES "_h_ps$")
+                list(APPEND format_args -enable-16bit-types)
+            endif()
         endif()
         set(out "${RENUT_GPU_GEN_DIR}/host_shaders/${STEM}.${fmt}.h")
         add_custom_command(
@@ -283,6 +287,13 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} overlay_ps ps_6_0)
     renut_host_shader(${TARGET} present_vs vs_6_0)
     renut_host_shader(${TARGET} present_ps ps_6_0)
+    if(NOT BANJO_DEKO3D_HOST_SHADERS)  # Switch 2 (2026-12-14): FSR 1 at scan-out (present.cpp), Vulkan only
+        renut_host_shader(${TARGET} present_easu_ps ps_6_0)
+        renut_host_shader(${TARGET} present_rcas_ps ps_6_0)
+        renut_host_shader(${TARGET} present_easu_h_ps ps_6_2)  # renut_fsr_fp16
+        renut_host_shader(${TARGET} present_rcas_h_ps ps_6_2)
+        renut_host_shader(${TARGET} present_rcas_lite_h_ps ps_6_2)  # renut_fsr_light
+    endif()
     renut_host_shader(${TARGET} depth_resolve_ps ps_6_0)
     renut_host_shader(${TARGET} depth_resolve_ms_ps ps_6_0)
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)

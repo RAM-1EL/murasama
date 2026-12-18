@@ -43,7 +43,10 @@ if(NOT TARGET rex::nvk)
     # silently linked it instead of REXGLUE_SWITCH_NVK_SDK's (nfsmw, Mesa 26.2.2), so the renderer's driver paths
     # (patch_nvk_set4, the nvk_switch_draw contract) stayed off. Found by banjo-nx; check the ELF with
     # `strings -n 8 out/nx/sa2 | grep -m1 "Mesa 26"`.
-    if(REXGLUE_SWITCH_NO_NVK)
+    if(REXGLUE_PLATFORM_SWITCH2)
+        # Switch 2: OunceVK. Its libvulkan.a is a linker script (-louncevk -lstdc++ -lm): no expat or zstd.
+        target_link_libraries(rexglue_switch_nvk INTERFACE "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" z nx stdc++ m)
+    elseif(REXGLUE_SWITCH_NO_NVK)
         target_link_libraries(rexglue_switch_nvk INTERFACE zstd z nx stdc++ m)
     else()
     target_link_libraries(rexglue_switch_nvk INTERFACE
@@ -160,6 +163,14 @@ function(rexglue_switch_add_nro target_name)
     # Changing the icon must re-run packaging even when executable sources are unchanged.
     set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS "${ARG_ICON}")
     set(_dir "$<TARGET_FILE_DIR:${target_name}>")
+    if(REXGLUE_PLATFORM_SWITCH2)
+        # Switch 2 port: nand-guard and the cntvct_el0 check on the ELF before anything is packaged
+        # (switch2/check-elf.sh). A failure stops here: no NRO is written.
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../switch2/check-elf.sh" "$<TARGET_FILE:${target_name}>"
+            COMMENT "Checking ${target_name} (nand-guard, cntvct_el0)"
+            VERBATIM)
+    endif()
     add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}"
             "${_dir}/${target_name}.nacp"

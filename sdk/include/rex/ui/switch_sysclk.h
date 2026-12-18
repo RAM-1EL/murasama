@@ -11,7 +11,8 @@
 
 namespace rex::ui::switch_sysclk {
 
-#if REX_PLATFORM_SWITCH
+// Switch 2 (kaiHEN): no SaltyNX, Reverse-NX or sys-clk, and no clock overrides: the no-op versions.
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 
 // Once per second. "effective" is the mode the game obeys (Reverse-NX's if set) and "real" the
 // hardware's: something is done whenever they differ, in either direction, which is exactly what

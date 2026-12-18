@@ -38,6 +38,17 @@ namespace rex::memory::detail {
 ///   - macOS arm64:    16KB granularity  -> offset
 ///   - macOS x86_64:    4KB granularity  -> no offset
 ///   - Linux (any):     4KB granularity  -> no offset (mmap handles it natively)
+#if REX_PLATFORM_SWITCH2
+// Switch 2 (kaiHEN): no mirror views. Physical memory sits once at arena + 0xA0000000; the 0xC0000000 and
+// 0xE0000000 views fold onto it, the E0 one 4 KB higher (as on the 360). Same as REX_PHYS_HOST_OFFSET in the pch and
+// Memory::TranslateVirtual (Trishula's layer).
+constexpr int64_t PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+  return guest_addr >= 0xC0000000u
+             ? int64_t(0xA0000000) - int64_t(guest_addr & 0xE0000000u) +
+                   (guest_addr >= 0xE0000000u ? 0x1000 : 0)
+             : 0;
+}
+#else
 constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
@@ -45,6 +56,7 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
   return 0u;
 #endif
 }
+#endif  // REX_PLATFORM_SWITCH2
 
 }  // namespace rex::memory::detail
 
@@ -385,7 +397,14 @@ class Memory {
   // Note that the contents at the specified host address are big-endian.
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) const {
-#if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
+#if REX_PLATFORM_SWITCH2
+    // One copy of physical memory at +0xA0000000: fold the 0xC0000000/0xE0000000 views (the E0 one 4 KB higher).
+    if (guest_address >= 0xC0000000u) {
+      return reinterpret_cast<T>(physical_membase_ + (guest_address & 0x1FFFFFFFu) +
+                                 (guest_address >= 0xE0000000u ? 0x1000u : 0u));
+    }
+    return reinterpret_cast<T>(virtual_membase_ + guest_address);
+#elif REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
     uint8_t* host_address = virtual_membase_ + guest_address;
     const auto heap = LookupHeap(guest_address);
     if (heap) {
@@ -597,6 +616,9 @@ class Memory {
 
   rex::memory::FileMappingHandle mapping_ = rex::memory::kFileMappingHandleInvalid;
   uint8_t* mapping_base_ = nullptr;
+#if REX_PLATFORM_SWITCH2
+  void* switch_arena_block_ = nullptr;  // the guest arena's heap block (Initialize)
+#endif
   union {
     struct {
       uint8_t* v00000000;

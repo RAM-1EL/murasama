@@ -70,6 +70,10 @@ struct PushConstants
     uint64_t VertexShaderConstants;
     uint64_t PixelShaderConstants;
     uint64_t SharedConstants;
+    // Switch 2 (2026-12-15, renut_vertex_base_push): what the vertex ID lacks of the guest vertex index, added to
+    // g_Tessellation.w (render/draw.cpp DrawPushConstants), so that SharedConstants does not change at every draw.
+    uint VertexBase;
+    uint VertexBasePad;
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants;
@@ -138,7 +142,12 @@ struct RenutUboShared { uint4 v[RENUT_SHARED_VECTORS]; };
 #define g_MemExportAddress         RENUT_SHARED_UINT64(960)
 #define g_MemExportStream(i)       RENUT_SHARED_UINT4(976 + (i)*16)
 // 1040: tessellated draws (see renutVertexRegisters).
+#ifndef BANJO_DEKO3D
+// Switch 2 (renut_vertex_base_push): w + the push constant's VertexBase (one of the two is 0).
+#define g_Tessellation             (RENUT_SHARED_UINT4(1040) + uint4(0u, 0u, 0u, g_PushConstants.VertexBase))
+#else
 #define g_Tessellation             RENUT_SHARED_UINT4(1040)
+#endif
 // 1056..1311: one element description per vertex input vfetchBound reads (see there).
 #define g_BoundFetch(i)            RENUT_SHARED_UINT4(1056 + (i)*16)
 // banjo-nx: the Xenos clamps' bounds (RCP, RSQ, LOG...: clamp(x, FLT_MIN, FLT_MAX), FLT_MIN being -FLT_MAX here)

@@ -69,7 +69,9 @@ extern "C" {
  * which was measured to be mandatory: in applet mode the process gets 400 MB, and
  * guest physical memory alone is 512.
  */
+#if !defined(__SWITCH2__)  // Switch 2 (kaiHEN): libounce's defaults, as Trishula runs with
 u32 __nx_applet_type = AppletType_Application;
+#endif
 
 /*
  * With 0, libnx gives the newlib heap all available memory, and in this
@@ -94,7 +96,12 @@ u32 __nx_applet_type = AppletType_Application;
  * asks for) and leave the rest free for the mappings. What the GPU uses
  * (textures, buffers and compiled shaders) does not come from here.
  */
+#if !defined(__SWITCH2__)
 size_t __nx_heap_size = 1024ull * 1024 * 1024;  /* see below */
+#else
+/* Switch 2 (kaiHEN): no cap. Nothing is remapped there (memory_switch2.cpp): the guest arena is one 3 GB block
+ * taken from the heap, so the heap must get all the memory kaiHEN gives (libounce's default, as in Trishula). */
+#endif
 
 /*
  * The exception handler stack is no longer declared here.

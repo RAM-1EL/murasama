@@ -34,6 +34,11 @@
 #define REX_PLATFORM_WIN32 1
 #elif defined(__SWITCH__)
 #define REX_PLATFORM_SWITCH 1
+#if defined(__SWITCH2__)
+// Switch 2 under kaiHEN (libounce): no mirror mappings and no fault handling. The *_switch2.cpp files replace the
+// Switch 1 memory and exception layer; everything else of REX_PLATFORM_SWITCH applies.
+#define REX_PLATFORM_SWITCH2 1
+#endif
 // Switch is POSIX-ish (newlib): pthreads, signals, sockets, dirent. It follows
 // the same pattern as Android, which also turns on LINUX to reuse the _posix
 // layer. The real gaps (mman, ucontext, dlfcn, syscall) are handled with
@@ -53,6 +58,9 @@
 // so they can be used in static_assert and regular expressions.
 #ifndef REX_PLATFORM_SWITCH
 #define REX_PLATFORM_SWITCH 0
+#endif
+#ifndef REX_PLATFORM_SWITCH2
+#define REX_PLATFORM_SWITCH2 0
 #endif
 #ifndef REX_PLATFORM_MAC
 #define REX_PLATFORM_MAC 0

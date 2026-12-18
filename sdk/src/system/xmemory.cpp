@@ -9,7 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/ui/switch_boot_mark.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -121,6 +123,10 @@ Memory::~Memory() {
   heaps_.vE0000000.Dispose();
   heaps_.physical.Dispose();
 
+#if REX_PLATFORM_SWITCH2
+  std::free(switch_arena_block_);
+  switch_arena_block_ = nullptr;
+#endif
   // Unmap all views and close mapping.
   if (mapping_ != rex::memory::kFileMappingHandleInvalid) {
     UnmapViews();
@@ -134,7 +140,7 @@ Memory::~Memory() {
 }
 
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !REX_PLATFORM_SWITCH2
 extern "C" bool (*g_rex_hot_read_hook)(uint64_t host_address);
 namespace {
 Memory* g_hot_read_memory = nullptr;
@@ -158,7 +164,34 @@ bool UnwatchHotReadPage(uint64_t host_address) {
 }  // namespace
 #endif
 
+#if REX_PLATFORM_SWITCH2
+extern "C" uint8_t* g_rex_switch2_arena_base;  // memory_switch2.cpp
+extern "C" size_t g_rex_switch2_arena_size;
+#endif
+
 bool Memory::Initialize() {
+#if REX_PLATFORM_SWITCH2
+  // Switch 2 (kaiHEN) cannot map memory twice: one arena, no views (Trishula's layer). Guest 0x00000000-0x9FFFFFFF
+  // at arena + address; the 512 MB of physical memory once at arena + 0xA0000000, which the three physical views
+  // (0xA0000000, 0xC0000000, 0xE0000000) all use. Host code folds addresses in TranslateVirtual, recompiled code in
+  // REX_PHYS_HOST_OFFSET (the pch). The 0x7F000000 GPU writeback range is not aliased to physical memory.
+  constexpr size_t kArenaSize = 0xC0000000ull;
+  REX_BOOT_MARK("guest arena: malloc 3 GB");
+  switch_arena_block_ = std::malloc(kArenaSize + 0x10000);
+  if (!switch_arena_block_) {
+    REXSYS_ERROR("Unable to allocate the 3 GB guest arena.");
+    REX_BOOT_MARK("guest arena: malloc FAILED");
+    return false;
+  }
+  mapping_base_ = reinterpret_cast<uint8_t*>(
+      (reinterpret_cast<uintptr_t>(switch_arena_block_) + 0xFFFF) & ~uintptr_t(0xFFFF));
+  std::memset(mapping_base_, 0, kArenaSize);  // heap memory may hold old data
+  virtual_membase_ = mapping_base_;
+  physical_membase_ = mapping_base_ + 0xA0000000ull;
+  g_rex_switch2_arena_base = mapping_base_;  // memory_switch2.cpp: statistics, crash log
+  g_rex_switch2_arena_size = kArenaSize;
+  REX_BOOT_MARK("guest arena ready (cleared)");
+#else
   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
 
   // Create main page file-backed mapping. This is all reserved but
@@ -216,6 +249,7 @@ bool Memory::Initialize() {
 #endif
   virtual_membase_ = mapping_base_;
   physical_membase_ = mapping_base_ + 0x100000000ull;
+#endif  // REX_PLATFORM_SWITCH2
 
   REXSYS_INFO("Guest memory arena mapped: virtual base 0x{:016X}, physical base 0x{:016X}",
               reinterpret_cast<uintptr_t>(virtual_membase_),
@@ -234,11 +268,22 @@ bool Memory::Initialize() {
   // Prepare physical heaps.
   heaps_.physical.Initialize(this, physical_membase_, memory::HeapType::kGuestPhysical, 0x00000000,
                              0x20000000, 4096);
-  heaps_.vA0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xA0000000,
+#if REX_PLATFORM_SWITCH2
+  // membase chosen so membase + heap_base is the physical copy (see above). The 0xE0000000 view sits 4 KB higher
+  // in physical memory on the 360 (GetPhysicalAddress books its pages at +0x1000, the XDK's GPU conversion too).
+  uint8_t* const view_A0 = physical_membase_ - 0xA0000000ull;
+  uint8_t* const view_C0 = physical_membase_ - 0xC0000000ull;
+  uint8_t* const view_E0 = physical_membase_ - 0xE0000000ull + 0x1000;
+#else
+  uint8_t* const view_A0 = virtual_membase_;
+  uint8_t* const view_C0 = virtual_membase_;
+  uint8_t* const view_E0 = virtual_membase_;
+#endif
+  heaps_.vA0000000.Initialize(this, view_A0, memory::HeapType::kGuestPhysical, 0xA0000000,
                               0x20000000, 64 * 1024, &heaps_.physical);
-  heaps_.vC0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xC0000000,
+  heaps_.vC0000000.Initialize(this, view_C0, memory::HeapType::kGuestPhysical, 0xC0000000,
                               0x20000000, 16 * 1024 * 1024, &heaps_.physical);
-  heaps_.vE0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xE0000000,
+  heaps_.vE0000000.Initialize(this, view_E0, memory::HeapType::kGuestPhysical, 0xE0000000,
                               0x1FD00000, 4096, &heaps_.physical);
 
   // Protect the first and last 64kb of memory.
@@ -2058,7 +2103,7 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
   }
   // The header's constant is what the recompiled code and (off Windows) Memory::TranslateVirtual add instead of
   // asking the heap: it must be this heap's offset.
-  if (host_address_offset != detail::PhysicalHostOffset(heap_base)) {
+  if (!REX_PLATFORM_SWITCH2 && host_address_offset != detail::PhysicalHostOffset(heap_base)) {
     REXSYS_ERROR("Physical heap {:08X}: host address offset {:X}, but PhysicalHostOffset says {:X}", heap_base,
                  host_address_offset, detail::PhysicalHostOffset(heap_base));
     std::abort();
