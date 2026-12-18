@@ -25,7 +25,12 @@ list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES DEVKITPRO REXGLUE_SWITCH_NVK_SD
 set(REXGLUE_PLATFORM_SWITCH ON CACHE BOOL "Build rexglue for Nintendo Switch/libnx")
 # Switch 2 (kaiHEN, libounce): Vulkan is OunceVK, linked from the Switch 2 portlibs through the SDK's NVK slot.
 set(REXGLUE_PLATFORM_SWITCH2 ON CACHE BOOL "Switch 2 under kaiHEN (libounce, OunceVK)")
-set(REXGLUE_SWITCH_NO_NVK OFF CACHE BOOL "Switch 2: OunceVK, not deko3d" FORCE)
+option(MGR_DRAKO3D "Switch 2: Renut on drako3d (deko3d API for the Switch 2 GPU) instead of OunceVK" OFF)
+if(MGR_DRAKO3D)
+    set(REXGLUE_SWITCH_NO_NVK ON CACHE BOOL "Switch 2: drako3d, no Vulkan driver" FORCE)
+else()
+    set(REXGLUE_SWITCH_NO_NVK OFF CACHE BOOL "Switch 2: OunceVK, not deko3d" FORCE)
+endif()
 set(REXGLUE_ENABLE_TRACY OFF CACHE BOOL "Tracy is unavailable on Switch" FORCE)
 set(REXGLUE_ENABLE_PERF_COUNTERS OFF CACHE BOOL "No perf counters on Switch" FORCE)
 set(REXGLUE_USE_VULKAN ON CACHE BOOL "OunceVK" FORCE)

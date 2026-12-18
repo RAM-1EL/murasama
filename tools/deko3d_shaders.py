@@ -20,8 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import deko3d_glsl  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SPIRV_CROSS = os.path.join(ROOT, 'out', 'deko3d_tools', 'spirv-cross-build', 'spirv-cross.exe')
-UAM = os.path.join(ROOT, 'out', 'deko3d_tools', 'uam-build', 'uam.exe')
+SPIRV_CROSS = os.environ.get('DEKO3D_SPIRV_CROSS', os.path.join(ROOT, 'out', 'deko3d_tools', 'spirv-cross-build', 'spirv-cross.exe'))
+UAM = os.environ.get('DEKO3D_UAM', os.path.join(ROOT, 'out', 'deko3d_tools', 'uam-build', 'uam.exe'))
 NO_UAM = False
 
 

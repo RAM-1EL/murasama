@@ -119,7 +119,11 @@ int SpreadPreferredCore(uint32_t mask, int preferred) {
 // Switch 2 (2026-12-14): the guest main thread's time in guest waits and sleeps, for the renderer's hitch log
 // (RexGuestMainWaitCumulative): a long game frame with no rendering work is the game itself, working or waiting.
 std::atomic<uint64_t> g_main_wait_n{0}, g_main_wait_ns{0};
+#if REX_PLATFORM_SWITCH
 bool IsGuestMainThread() { return t_guest_kind == 1; }
+#else
+bool IsGuestMainThread() { return false; }  // host build: no guest core layout
+#endif
 void NoteGuestMainWait(uint64_t ns) {
   g_main_wait_n.fetch_add(1, std::memory_order_relaxed);
   g_main_wait_ns.fetch_add(ns, std::memory_order_relaxed);

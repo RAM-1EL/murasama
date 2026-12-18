@@ -1135,8 +1135,12 @@ namespace plume {
         usage.ssboMask = uint32_t(strtoul(field("ssbo=").c_str(), nullptr, 16));
         usage.textures = field("tex=") == "1";
         usage.txqMask = uint32_t(strtoul(field("txq=").c_str(), nullptr, 16));  // banjo-nx (2026-10-19)
-        // texb=k:textureWord:samplerWord,... in binding order
-        const std::string texb = field("texb=");
+        // texb=k:textureWord:samplerWord,... in binding order (texp=: the same with push constant words, drako3d)
+        std::string texb = field("texb=");
+        if (texb.empty()) {
+            texb = field("texp=");
+            usage.texFromPush = !texb.empty();
+        }
         size_t q = 0;
         while (q < texb.size()) {
             const size_t comma = texb.find(',', q);
@@ -1661,6 +1665,7 @@ namespace plume {
             p->uboMask[i] = stages[i]->usage.uboMask;
             p->ssboMask[i] = stages[i]->usage.ssboMask;
             p->texBindings[i] = stages[i]->usage.texBindings;
+            p->texFromPush[i] = stages[i]->usage.texFromPush;
             p->txqMask[i] = stages[i]->usage.txqMask;
             p->boundTextures = p->boundTextures || !p->texBindings[i].empty();
             p->textures = p->textures || stages[i]->usage.textures;
@@ -1820,6 +1825,8 @@ namespace plume {
             p->shader = loadVariant(shader, desc.specConstants, desc.specConstantsCount);
             p->uboMask = shader->usage.uboMask;
             p->ssboMask = shader->usage.ssboMask;
+            if (shader->usage.texFromPush)
+                p->texBindings = shader->usage.texBindings;
         }
         p->valid = p->shader != nullptr;
         return p;

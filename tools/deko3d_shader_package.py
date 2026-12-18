@@ -26,7 +26,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ZSTD = r'C:\devkitPro\msys2\usr\bin\zstd.exe'
+ZSTD = os.environ.get('DEKO3D_ZSTD', r'C:\devkitPro\msys2\usr\bin\zstd.exe')
 
 
 def fwd(p):
