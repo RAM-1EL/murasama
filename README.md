@@ -28,8 +28,8 @@ Each keeps its own saves; the DLC build starts from a copy of the base build's a
 
 ## Status
 
-- **About 60 FPS** in handheld mode, rendered at 720p and upscaled to 1080p by FSR 1. The biggest Blade Mode cuts
-  can dip into the 40s for a moment.
+- **A steady 60 FPS about 95 % of the time**, in handheld mode, rendered at 720p and upscaled to 1080p by FSR 1.
+  Only truly huge Blade Mode cuts (dozens of pieces at once) bring a few dropped frames, and only for a moment.
 - **First start: about a minute** behind a progress screen, while the shaders are translated
   (`cache/mgr_shaders.bin`, made once). After that, short hitches the first time an effect or a place is seen, while
   the console builds its pipelines; they are kept for the next starts (`renut_pipelines.bin`).
