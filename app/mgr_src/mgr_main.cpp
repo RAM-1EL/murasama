@@ -123,10 +123,19 @@ REXCVAR_DEFINE_BOOL(mgr_startup_prewarm, true, "MGR cache",
                     "Show the shader preparation screen and load or compile every game shader before the game starts")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+#if defined(MGR_SD_SHADERS)
+#include "sd_shaders.h"  // switch2/shaderkit: the shaders built from the player's data000.cpk at the first start
+#endif
+
 namespace {
 struct ShaderPrewarmState {
   std::atomic<uint32_t> done{0}, total{0}, compiled{0}, failed{0};
   std::atomic<bool> finished{false};
+  // MGR_SD_SHADERS: the first start's build (shaderkit::Stage, -1 none); build_error is written before build_failed.
+  std::atomic<int> build_stage{-1};
+  std::atomic<uint32_t> build_done{0}, build_total{0};
+  std::atomic<bool> build_failed{false};
+  std::string build_error;
 };
 ShaderPrewarmState g_shader_prewarm;
 
@@ -153,7 +162,21 @@ class MgrShaderPrewarmDialog final : public rex::ui::ImGuiDialog {
     ImGui::Spacing();
     ImGui::TextUnformatted("PREPARING SHADERS");
     ImGui::Spacing();
-    if (total) {
+    const int stage = g_shader_prewarm.build_stage.load();
+    if (g_shader_prewarm.build_failed.load()) {
+      // MGR_SD_SHADERS: the game cannot draw without them; it does not start.
+      ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "The shaders could not be built from the game files:");
+      ImGui::TextWrapped("%s", g_shader_prewarm.build_error.c_str());
+      ImGui::Spacing();
+      ImGui::TextUnformatted("Check game_root/media/data000.cpk next to the NRO, then press HOME to close.");
+    } else if (stage >= 0 && stage <= 2) {
+      // MGR_SD_SHADERS: the first start (shaderkit::Stage).
+      static const char* const kStage[] = {"Reading the game files", "Translating shaders", "Saving"};
+      const uint32_t bdone = g_shader_prewarm.build_done.load(), btotal = g_shader_prewarm.build_total.load();
+      ImGui::TextUnformatted("First launch: building the shaders from your game files (once).");
+      ImGui::Text("%s: %u / %u", kStage[stage], bdone, btotal);
+      ImGui::ProgressBar(btotal ? float(bdone) / float(btotal) : 0.f, ImVec2(width, 22));
+    } else if (total) {
       ImGui::Text("Shaders: %u / %u   (compiled now: %u)", done, total, compiled);
       ImGui::ProgressBar(float(done) / float(total), ImVec2(width, 22));
     } else {
@@ -252,7 +275,7 @@ class MgrApp : public rex::ReXApp {
           std::fclose(f);
         }
       }
-      REXLOG_INFO("[switch2] build s2.79; mgr.toml: {}", first);
+      REXLOG_INFO("[switch2] build s2.79-sd; mgr.toml: {}", first);
       // What the kept settings ended up as, the built-in values and mgr.toml's together.
       std::string kept;
       for (const char* key : {"renut_fsr_light", "banjo_prewarm_threads", "banjo_background_compile_core",
@@ -365,7 +388,14 @@ class MgrApp : public rex::ReXApp {
 #if defined(MGR_RENUT_RENDERER)
 #if defined(MGR_RENUT_RENDERER) && !defined(MGR_NATIVE_RENDERER) && REX_PLATFORM_SWITCH
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
-    if (banjo::renut_gpu::Active() && REXCVAR_GET(mgr_startup_prewarm))
+#if defined(MGR_SD_SHADERS)
+    // A first start's build needs the screen and its thread, whatever mgr_startup_prewarm says, and whether the
+    // shaders are on the SD card is only known later (sd_shaders::Init, OnFinalizePaths): always.
+    const bool build = true;
+#else
+    const bool build = false;
+#endif
+    if (banjo::renut_gpu::Active() && (build || REXCVAR_GET(mgr_startup_prewarm)))
       prewarm_dialog_ = std::make_unique<MgrShaderPrewarmDialog>(drawer);
   }
 
@@ -379,6 +409,24 @@ class MgrApp : public rex::ReXApp {
     REXLOG_INFO("[mgr-prewarm] Preparing shaders before guest launch");
     window()->RequestPresenterUIPaintFromUIThread();
     prewarm_worker_ = std::thread([this] {
+#if defined(MGR_SD_SHADERS)
+      if (!mgr::sd_shaders::Ready()) {
+        std::string error;
+        const bool built = mgr::sd_shaders::Build(
+            [](int stage, size_t done, size_t total) {
+              g_shader_prewarm.build_total.store(uint32_t(total));
+              g_shader_prewarm.build_done.store(uint32_t(done));
+              g_shader_prewarm.build_stage.store(stage);
+            },
+            error);
+        if (!built) {
+          g_shader_prewarm.build_error = error;
+          g_shader_prewarm.build_failed.store(true);
+          return;  // no game without its shaders: the screen says why
+        }
+        g_shader_prewarm.build_stage.store(-1);
+      }
+#endif
       renut::gpu::PrewarmShaders([](uint32_t done, uint32_t total, uint32_t compiled, uint32_t failed) {
         g_shader_prewarm.total.store(total);
         g_shader_prewarm.compiled.store(compiled);
@@ -432,6 +480,10 @@ class MgrApp : public rex::ReXApp {
 
   std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& defaults,
       std::function<void(rex::PathConfig)> resume) override {
+#if defined(MGR_SD_SHADERS) && REX_PLATFORM_SWITCH
+    // Before the renderer: its pipeline prebuild reads the shader table as it starts.
+    if (banjo::renut_gpu::Active()) mgr::sd_shaders::Init(defaults.game_data_root.string());
+#endif
     if (banjo::renut_gpu::Active() &&
         !renut::gpu::StartRenderer(app_context(), [this] { return imgui_drawer(); })) {
       throw std::runtime_error("MGR: failed to start the reNut graphics backend");

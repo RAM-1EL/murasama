@@ -39,6 +39,9 @@
 #include "me/me_platform_compat.h"  // RexSwitchPinCurrentThreadToCore and the priority helper (no-ops off the Switch)
 #include "renut_engine/gpu/backend/backend.h"
 #include "shader_cache.h"
+#if defined(MGR_SD_SHADERS)
+#include "sd_shaders.h"  // switch2/shaderkit
+#endif
 
 // banjo-nx's own renderer defines these (me_native_system.cpp, masseffect_native_draws.cpp); they mean the same job
 // here: the renderer's main thread and its background pipeline compiles.
@@ -1476,9 +1479,15 @@ void BeforeDeviceCreated() {
   const std::filesystem::path path = folder / "renut_pipelines.bin";
   // The shader package in the tag: a new one starts the file over, so entries of shaders no build has any more do not
   // pile up (banjo-nx's own cache once reached 258 MB that way). The driver checks its own version and cache UUID.
+#if defined(MGR_SD_SHADERS)
+  // Switch 2 port: the shaders may not be built yet (the first start builds them after this): the key names what they
+  // are made from instead (switch2/shaderkit/sd_shaders.h).
+  const std::string tag = mgr::sd_shaders::PipelineTag();
+#else
   const std::string tag = fmt::format("renut|layout {}|spirv {} {}|entries {}", g_shaderCacheLayout,
                                       g_spirvCacheCompressedSize, g_spirvCacheDecompressedSize,
                                       g_shaderCacheEntryCount);
+#endif
   plume::ConfigureVulkanPipelineCache(path.string(), tag);
 #if defined(__SWITCH__)
   // A save writes nothing, without asking the driver for its data, when every creation since the last one hit.
