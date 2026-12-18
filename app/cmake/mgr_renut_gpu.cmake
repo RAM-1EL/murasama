@@ -54,12 +54,22 @@ if(REXGLUE_PLATFORM_SWITCH2)
     set(PLUME_SWITCH_NO_NVK OFF CACHE BOOL "" FORCE)
     set(PLUME_SWITCH_OUNCEVK ON CACHE BOOL "" FORCE)
     set(PLUME_DEKO3D OFF CACHE BOOL "deko3d back end (Switch 1 only)" FORCE)
+    # Switch 2 port: ON = no translated game shader in the NRO; it builds them from the player's own data000.cpk at the
+    # first start, into cache/mgr_shaders.bin next to it (switch2/shaderkit). OFF = the cache of switch2/host_shaders.sh
+    # built in (game data, not for distribution).
+    option(MGR_SD_SHADERS "Switch 2: game shaders built on the console from data000.cpk (switch2/shaderkit)" OFF)
+    if(MGR_SD_SHADERS)
+        function(banjo_renut_shader_cache_override TARGET)
+            target_sources(${TARGET} PRIVATE "${CMAKE_SOURCE_DIR}/../switch2/shaderkit/sd_shaders.cpp")
+        endfunction()
+    else()
     set(BANJO_RENUT_SHADER_CACHE_CPP "${CMAKE_SOURCE_DIR}/out/renut_switch/shader_cache_switch.cpp" CACHE FILEPATH
         "Renut's SPIR-V shader cache (switch2/host_shaders.sh)" FORCE)
     function(banjo_renut_shader_cache_override TARGET)
         target_sources(${TARGET} PRIVATE "${BANJO_RENUT_SHADER_CACHE_CPP}")
         set_source_files_properties("${BANJO_RENUT_SHADER_CACHE_CPP}" PROPERTIES GENERATED TRUE SKIP_PRECOMPILE_HEADERS ON)
     endfunction()
+    endif()
 elseif(REXGLUE_PLATFORM_SWITCH)
     # plume's Switch backend (UnleashedRecomp-NX's patches, thirdparty/plume): VK_NN_vi_surface on libnx's window and
     # Mesa's static NVK, the same driver the SDK links (REXGLUE_SWITCH_NVK_SDK).
@@ -157,6 +167,9 @@ if(COMMAND rexglue_apply_target_settings)
     rexglue_apply_target_settings(mgr_renut_gpu)
 endif()
 renut_gpu_setup(mgr_renut_gpu)
+if(REXGLUE_PLATFORM_SWITCH2 AND MGR_SD_SHADERS)
+    include("${CMAKE_SOURCE_DIR}/../switch2/shaderkit/shaderkit.cmake")
+endif()
 target_compile_definitions(mgr_renut_gpu PRIVATE MGR_RENUT_RENDERER=1 SA2_RENUT_RENDERER=1)
 if(REXGLUE_PLATFORM_SWITCH AND REXGLUE_SWITCH_NO_NVK)
     # sa2-nx (2026-10-20): no Vulkan driver in this build: Renut on deko3d whatever sa2_renderer / renut_gpu_backend

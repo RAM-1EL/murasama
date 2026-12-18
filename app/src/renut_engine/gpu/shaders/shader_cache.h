@@ -51,7 +51,11 @@ struct ShaderLiteral {
   uint32_t reg;
   uint32_t value[4];
 };
+#if defined(MGR_SD_SHADERS)  // Switch 2 port: the table from the SD card (switch2/shaderkit/sd_shaders.cpp), see below
+extern ShaderLiteral *g_shaderLiterals;
+#else
 extern ShaderLiteral g_shaderLiterals[];
+#endif
 
 // A vertex element as the shader's vfetch describes it: what a vertex
 // declaration bound to the shader would say.
@@ -71,9 +75,17 @@ struct ShaderVertexInput {
 constexpr uint8_t kVertexInputBoundFetch = 4;
 constexpr uint32_t kMaxBoundFetches = 16;
 
+#if defined(MGR_SD_SHADERS)
+// Switch 2 port: the table is loaded from cache/mgr_shaders.bin next to the NRO, made there from the player's own
+// data000.cpk at the first start (switch2/shaderkit/sd_shaders.h): pointers, empty until then.
+extern ShaderCacheEntry *g_shaderCacheEntries;
+extern size_t g_shaderCacheEntryCount;
+extern ShaderVertexInput *g_shaderVertexInputs;
+#else
 extern ShaderCacheEntry g_shaderCacheEntries[];
 extern const size_t g_shaderCacheEntryCount;
 extern ShaderVertexInput g_shaderVertexInputs[];
+#endif
 
 // Entry layout the generator wrote. A cache from an older XenosRecomp lacks
 // the symbol and fails to link rather than zero-filling the newer fields.
@@ -88,6 +100,12 @@ extern const size_t g_dxilCacheCompressedSize;
 extern const size_t g_dxilCacheDecompressedSize;
 
 // The compressed blob is an assembler symbol in the shared host/Switch cache.
+#if defined(MGR_SD_SHADERS)
+extern "C" const uint8_t *g_compressedSpirvCache;
+extern size_t g_spirvCacheCompressedSize;
+extern size_t g_spirvCacheDecompressedSize;
+#else
 extern "C" const uint8_t g_compressedSpirvCache[];
 extern const size_t g_spirvCacheCompressedSize;
 extern const size_t g_spirvCacheDecompressedSize;
+#endif
