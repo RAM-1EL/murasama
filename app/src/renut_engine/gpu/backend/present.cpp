@@ -57,12 +57,19 @@ REXCVAR_DEFINE_BOOL(sa2_renut_gamma_ramp, true, "SA2/Renderer",
                     "Renut's renderer: apply the game's display gamma ramp at scan-out, as the Xbox 360's display "
                     "controller, the emulated GPU and the native renderer do (off: the frame as rendered, lighter)");
 
-#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
+#if defined(__SWITCH2__) && (!defined(PLUME_DEKO3D) || defined(PLUME_DEKO3D_DRAKO))  // FSR 1: OunceVK and drako3d
 #include "host_shaders/present_easu_ps.spirv.h"
 #include "host_shaders/present_rcas_ps.spirv.h"
+#if defined(PLUME_DEKO3D)
+// drako3d (2026-12-18): FSR 1 in full precision only (EASU then RCAS), the shaders made by tools/deko3d_host_shader.py
+// with push-bound textures; the half-precision and light variants are not built (uam2 and 16-bit types).
+#include "host_shaders/present_easu_ps.deko3d.h"
+#include "host_shaders/present_rcas_ps.deko3d.h"
+#else
 #include "host_shaders/present_easu_h_ps.spirv.h"
 #include "host_shaders/present_rcas_h_ps.spirv.h"
 #include "host_shaders/present_rcas_lite_h_ps.spirv.h"
+#endif
 // Switch 2 (2026-12-14): AMD FidelityFX FSR 1 at scan-out, when the frame is smaller than what it fills on the output
 // (a 720p render on the 1080p output): EASU to a target of that size, then RCAS (sharpening) to the swapchain.
 REXCVAR_DEFINE_BOOL(renut_fsr, true, "Nuts&Bolts/Graphics",
@@ -302,7 +309,7 @@ constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::R8G8B8A8_UNO
 constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 #endif
 
-#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
+#if defined(__SWITCH2__) && (!defined(PLUME_DEKO3D) || defined(PLUME_DEKO3D_DRAKO))  // FSR 1: OunceVK and drako3d
 // FSR 1's two pipelines and its intermediate target, made on first use. A target given up (the output's size changed:
 // docked <-> handheld) is kept until the frames that may still read it are done.
 struct FsrState {
@@ -329,6 +336,11 @@ bool BuildFsrPipelines(VideoState &s) {
     return f.easu && f.rcas;
   f.tried = true;
   // Switch 2 (2026-12-14, renut_fsr_fp16): the half-precision shaders when the device has the features.
+#if defined(PLUME_DEKO3D)
+  // drako3d: full precision, the best picture
+  f.easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_easu_ps), "present_easu_ps");
+  f.rcas_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_rcas_ps), "present_rcas_ps");
+#else
   const bool fp16 = REXCVAR_GET(renut_fsr_fp16) && plume::VulkanShaderFloat16();
   if (fp16) {
     f.easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_easu_h_ps), "present_easu_h_ps");
@@ -337,10 +349,15 @@ bool BuildFsrPipelines(VideoState &s) {
     f.easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_easu_ps), "present_easu_ps");
     f.rcas_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_rcas_ps), "present_rcas_ps");
   }
+#endif
+#if defined(PLUME_DEKO3D)
+  RGPU_INFO("[renut] FSR 1 in full precision (drako3d)");
+#else
   RGPU_INFO("[renut] FSR 1 in {} precision (renut_fsr_fp16 {}, device shaderFloat16 {})", fp16 ? "half" : "full",
             REXCVAR_GET(renut_fsr_fp16) ? "on" : "off", plume::VulkanShaderFloat16() ? "yes" : "no");
   if (fp16 && REXCVAR_GET(renut_fsr_light))
     f.lite_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_rcas_lite_h_ps), "present_rcas_lite_h_ps");
+#endif
   if (!f.easu_ps || !f.rcas_ps || !s.present_vs) {
     RGPU_ERROR("FSR 1: its shaders could not be made; the bilinear scan-out stays");
     return false;
@@ -715,7 +732,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   const uint32_t out_h = s.swap_chain->getHeight();
 
   const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
-#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
+#if defined(__SWITCH2__) && (!defined(PLUME_DEKO3D) || defined(PLUME_DEKO3D_DRAKO))  // FSR 1: OunceVK and drako3d
   const bool fsr = scan_out && RecordFsrEasu(s, *image, out_w, out_h);
 #endif
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -733,7 +750,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (!covers)
     cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
-#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
+#if defined(__SWITCH2__) && (!defined(PLUME_DEKO3D) || defined(PLUME_DEKO3D_DRAKO))  // FSR 1: OunceVK and drako3d
   if (fsr)
     RecordFsrRcas(s, *image, out_w, out_h);
   else

@@ -295,9 +295,11 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} overlay_ps ps_6_0)
     renut_host_shader(${TARGET} present_vs vs_6_0)
     renut_host_shader(${TARGET} present_ps ps_6_0)
-    if(NOT BANJO_DEKO3D_HOST_SHADERS)  # Switch 2 (2026-12-14): FSR 1 at scan-out (present.cpp), Vulkan only
+    if(NOT BANJO_DEKO3D_HOST_SHADERS OR PLUME_DEKO3D_DRAKO)  # Switch 2 (2026-12-14): FSR 1 at scan-out (present.cpp)
         renut_host_shader(${TARGET} present_easu_ps ps_6_0)
         renut_host_shader(${TARGET} present_rcas_ps ps_6_0)
+    endif()
+    if(NOT BANJO_DEKO3D_HOST_SHADERS)  # its half-precision variants: Vulkan only
         renut_host_shader(${TARGET} present_easu_h_ps ps_6_2)  # renut_fsr_fp16
         renut_host_shader(${TARGET} present_rcas_h_ps ps_6_2)
         renut_host_shader(${TARGET} present_rcas_lite_h_ps ps_6_2)  # renut_fsr_light
