@@ -1,98 +1,158 @@
-<p align=center><img src="app/icon_mgr.jpg" alt="" width="20%"></p>
-<h1 align=center>Metal Gear Rising: Revengeance — Nintendo Switch port (deko3d)</h1>
+# Murasama
 
-An experimental native Nintendo Switch port of the Xbox 360 version of **Metal Gear Rising: Revengeance** (2013).
+<img src="switch2/icon.jpg" width="160" align="right" alt="Murasama's icon: the kanji 斬 cut by a blade">
 
-It is not an emulator. The PowerPC code of the game's `default.xex` is statically recompiled to C++ with
-[ReXGlue](https://github.com/rexglue/rexglue-sdk) and compiled for the Switch. The game's Direct3D calls are drawn by
-[Renut](https://github.com/masterspike52/reNut)'s renderer on [plume](https://github.com/renderbag/plume)'s deko3d
-back end (the Switch's own graphics API, no Vulkan driver), the road [sa2-nx](https://github.com/chanseyisthebest/sa2-nx)
-took for its 1.0.3.
+**Metal Gear Rising: Revengeance (Xbox 360) on the Nintendo Switch 2**, as a homebrew for
+[kaiHEN](https://github.com/ouncebrew/kaihen). Murasama is a Switch 2 port of
+[mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko), the static recompilation of the Xbox 360 game built with
+[ReXGlue](https://github.com/rexglue/rexglue-sdk): its renderer runs on OunceVK (Vulkan), its files on the SD card.
 
-> [!IMPORTANT]
-> This repository contains **no game files and no code or data from the game**. You need your own copy of the
-> Xbox 360 game. Everything made from it (the recompiled code, the translated shaders, the game folder) is made on
-> your own computer.
+It is not an emulator: the game's PowerPC program was translated to C++ ahead of time and compiled for the console.
+
+**No game content is included.** The release NROs hold that translated program, but none of the game's files: no
+models, textures, sounds, videos or shaders. You need your own copy of the game for the Xbox 360. At the first start,
+Murasama translates the game's shaders on the console from your own files.
+
+> **Experimental software. Use it at your own risk.** Running homebrew on the Switch 2 through kaiHEN is unofficial
+> and carries risks, up to bricking the console. Murasama is checked to write only to the SD card, never to the
+> console's storage, but it comes with no warranty of any kind (see [LICENSE](LICENSE)).
+
+## Two builds
+
+| NRO | Branch | |
+|---|---|---|
+| `murasama.nro` | `main` | The game as on the disc (version 0.0.0.4) |
+| `murasama-dlc.nro` | `dlc` | The game's code with the title update 0.0.4.4, and the DLC (Jetstream Sam, Blade Wolf and the other add-ons) if you add them |
+
+Each keeps its own saves; the DLC build starts from a copy of the base build's at its first start.
 
 ## Status
 
-| | |
-|---|---|
-| Boots, menus, title, in-game | yes |
-| Frame rate (handheld, 720p internal, CPU 1785 MHz / GPU 768 MHz) | menus 55–60 FPS, gameplay 40–52 FPS |
-| Frame rate at stock clocks | not measured yet |
-| Shaders | all 1,202 of the game's shader containers are read from `media/data000.cpk`; compiled for the console once, at the first start (a progress screen) |
-| Tested on | one Switch (Atmosphère, title takeover) |
+- **About 60 FPS** in handheld mode, rendered at 720p and upscaled to 1080p by FSR 1. The biggest Blade Mode cuts
+  can dip into the 40s for a moment.
+- **First start: about a minute** behind a progress screen, while the shaders are translated
+  (`cache/mgr_shaders.bin`, made once). After that, short hitches the first time an effect or a place is seen, while
+  the console builds its pipelines; they are kept for the next starts (`renut_pipelines.bin`).
+- Tested on one console, base game and DLC. A rare crash at launch remains: start the game again.
 
-Report problems with the `logs/` folder of the game's SD folder.
+Problems: please report them with the `logs/` folder of the game's SD folder.
 
-## Requirements
+## What you need
 
-- A Switch with custom firmware (Atmosphère) and the homebrew menu started by **title takeover** (hold R while
-  starting a game) — applet mode does not have enough memory.
-- Your own copy of **Metal Gear Rising - Revengeance (USA, Europe) (En,Ja,Fr,De,Es,It,Pt)** for Xbox 360 (other versions are not supported), extracted: the folder that holds `default.xex`
-  and `media/` (`media/data000.cpk`, `media/data001.cpk`, `movie/`, `movie_ui/`, `sound/`).
-- About 8 GB free on the SD card (exFAT or FAT32: no file of the game is over 4 GB).
+- A Switch 2 running kaiHEN, and hbmenu (hold R while starting a game).
+- Your own **Metal Gear Rising: Revengeance** for the Xbox 360, **USA / Europe** (title 4B4E080A), extracted: the
+  folder with `default.xex` and `media/`. Other versions are not supported.
+- About 8 GB free on the SD card (10 GB with the DLC).
+- For the DLC build: your own title update 0.0.4.4 package and, if you have them, your own DLC packages (from your
+  Xbox 360), plus Python 3 on a PC to prepare them.
 
 ## Installing
 
-1. Open the installer page: **https://tuancapoo.github.io/mgr-nx-deko-installer/**
-2. Choose your game folder. The page checks your copy, downloads the build and makes the shader package
-   (`deko3d_glsl.bin`) from your own files. Your game files never leave your computer.
-3. Extract the zip into the root of the SD card: it makes `sdmc:/switch/mgr-nx-deko/`.
-4. Start the homebrew menu by title takeover and open **Metal Gear Rising deko3d**. The first start compiles every
-   shader for the console behind a progress screen (a few minutes, once).
+1. Make a folder `sdmc:/switch/murasama/` and copy `murasama.nro` into it.
+2. Copy your extracted game into it as `game_root/`: `sdmc:/switch/murasama/game_root/default.xex`,
+   `.../game_root/media/data000.cpk`, and so on.
+3. Start hbmenu (hold R while starting a game) and open **Murasama**. The first start translates the shaders
+   (about a minute, once).
+
+### The DLC build
+
+1. Copy `murasama-dlc.nro` into the same folder.
+2. Extract your title update package next to `game_root/`, as `update/`:
+
+   ```
+   python3 tools/stfs_extract.py <title update package> update
+   ```
+
+   It should give `update/default.xexp` and `update/patch_data/`.
+3. Optional, your DLC packages (2 GB): lay them out on the PC as the folder the DLC build reads, then copy it as
+   `sdmc:/switch/murasama/mgr-dlc/`:
+
+   ```
+   python3 tools/mgr_dlc_card.py <folder with your DLC packages> mgr-dlc
+   ```
+
+The title update and the DLC add no shader: both builds use the same `cache/mgr_shaders.bin`.
+
+```
+sdmc:/switch/murasama/
+├── murasama.nro
+├── murasama-dlc.nro
+├── game_root/        your game (default.xex, media/)
+├── update/           your title update (default.xexp, patch_data/), DLC build only
+├── mgr/              saves of murasama.nro (made by the game)
+├── mgr-dlc/          saves and DLC of murasama-dlc.nro
+├── cache/            the translated shaders (made at the first start)
+└── logs/
+```
+
+### Saves from or to the PC version
+
+`tools/mgr_save.py` converts saves between the PC (Steam) version and the Xbox 360 format Murasama uses, both ways.
+Neither format is encrypted. The console saves are `GameData_00` to `GameData_02` in
+`mgr/<profile>/4B4E080A/00000001/` (or `mgr-dlc/...` for the DLC build).
+
+```
+python3 tools/mgr_save.py to-console MGR.sav <folder> --slot 0 --out-slot 2
+python3 tools/mgr_save.py to-pc GameData_02 MGR.sav MGR-new.sav --slot 0
+```
+
+`to-console` writes slot 0 of `MGR.sav` as `<folder>/GameData_02`. `to-pc` writes a new copy of an existing PC
+`MGR.sav` with the console save in slot 0: the PC keeps a few things the Xbox 360 save has no room for (records of its
+extra chapters, keyboard bindings), which come from the PC file. The tool never overwrites a file: keep a backup of
+your saves anyway.
 
 ### Settings
 
-`sdmc:/switch/mgr-nx-deko/mgr.toml`:
+Everything is set for the best result: no settings file is needed. `sdmc:/switch/murasama/mgr.toml` can change:
 
 | Setting | Default | |
 |---|---|---|
-| `sa2_render_height_handheld`, `sa2_render_height_docked` | `720` | Internal resolution: 1280x720; `360` is lighter on the GPU |
-| `mgr_fps_limit` | `0` | `30` locks the game to 30 FPS (steadier frame pacing) |
+| `sa2_render_height_handheld`, `sa2_render_height_docked` | `720` | Internal resolution (`1080` costs frames) |
+| `renut_fsr` | `true` | FSR 1 upscaling to the screen |
 | `audio_mute` | `false` | |
-
-Overclocking (sys-clk) helps the CPU-bound scenes. It pushes the console beyond its design: your call and your risk.
 
 ## Building
 
-You need Windows, LLVM/clang 20, Visual Studio 2022 Build Tools, CMake + Ninja, devkitPro (devkitA64, libnx, deko3d,
-uam), Python 3, and your own copy of the game for the code generator and the shaders. The scripts in `tools/win/`
-run each step:
+On Linux (WSL works): ounce-devkit (devkitA64, libounce, the Switch 2
+portlibs), clang 20, CMake, Ninja, Python 3, and your own copy of the game for the code generator.
 
-| Script | |
-|---|---|
-| `tools/win/build_mgr_deko_pc_background.ps1` | PC build (Vulkan back end, for tests) |
-| `tools/win/build_mgr_deko_nx_background.ps1` | Switch build (`out/nx/sa2.nro`) |
-| `tools/win/smoke_mgr_deko_pc.ps1` | PC boot test with frame captures |
-| `tools/installer_probe/` | Reading the shader containers from `media/data000.cpk` (CPK, CRILAYLA) |
-| `tools/win/build_mgr_deko_shaders.ps1`, `tools/build_mgr_deko_package.py` | Shaders: containers → HLSL → SPIR-V → GLSL → DKSH, the packages |
-| `tools/renut_release_shaders.py` | The release build's shader table (numbers only); build with `-DMGR_RENUT_RELEASE_SHADERS=ON` |
+```
+GAME_DIR=/path/to/your/game switch2/setup.sh          # code generation from your default.xex (about 15 min)
+switch2/shaderkit/build.sh fetch && switch2/shaderkit/build.sh switch2
+export DEVKITPRO=/opt/devkitpro REXSDK_DIR=$PWD/sdk
+cmake -S app -B out/nx2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR=$PWD/sdk -DREXGLUE_BUILD_HOST_TOOLS=OFF \
+      -DCMAKE_TOOLCHAIN_FILE=$PWD/switch2/cmake/switch2-devkitA64.cmake -DMGR_SD_SHADERS=ON
+ninja -C out/nx2 sa2
+switch2/check-elf.sh out/nx2/sa2      # switch2/nand-guard.sh (no system storage access), no cntvct_el0
+```
+
+`MGR_SD_SHADERS=ON` is the release scheme (shaders translated on the console, `switch2/shaderkit/`). Without it,
+the build embeds the shaders made on the PC by `switch2/host_shaders.sh` (setup.sh runs it): such an NRO holds game
+data and is for your own use only. The release NROs are also built with a profile of the game (`-DMGR_PGO=use`,
+`switch2/pgo_merge.sh`), for a few more FPS. The DLC build (`dlc` branch) adds the title update's code generation:
+see `tu-port/`.
 
 ## Credits
 
+- **[mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)** by tuancapoo — the Switch port Murasama is built on.
+- **[sa2-nx](https://github.com/chanseyisthebest/sa2-nx)** — the Switch port mgr-nx-deko is built on.
 - **[ReXGlue](https://github.com/rexglue/rexglue-sdk)** — the static recompiler and runtime.
-- **[sa2-nx](https://github.com/chanseyisthebest/sa2-nx)** — the Switch port this one is built on: the runtime
-  changes, the Renut renderer on deko3d, the release shader scheme and the installer design.
-- **[Renut](https://github.com/masterspike52/reNut)** and **banjo-nx** — the Direct3D-level renderer and its deko3d
-  back end; **[plume](https://github.com/renderbag/plume)** — the graphics abstraction.
-- **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** (reblue fork) — the shader translator.
-- **peggle2-nx-installer**, **[nfsmw-nx-installer](https://github.com/StevensND/nfsmw-nx-installer)** — the
-  browser installer and its shader chain; **masseffect-nx** — the native renderer lineage.
+- **[Renut](https://github.com/masterspike52/reNut)**, **[plume](https://github.com/renderbag/plume)** — the
+  renderer and its graphics abstraction.
+- **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** (reblue fork),
+  **[glslang](https://github.com/KhronosGroup/glslang)**, **[SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)**
+  — the shader translation, on the console.
+- **[kaiHEN](https://github.com/ouncebrew/kaihen)** and ounce-devkit — homebrew on the Switch 2.
+- Icon: the kanji 斬 in the Yuji Boku font (SIL Open Font License).
 - The libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The Switch 2 port was written by RAMIEL with Claude (Anthropic).
 
 ## Legal
 
 No affiliation with Konami, PlatinumGames, Microsoft or Nintendo. "Metal Gear Rising: Revengeance" is a trademark of
-Konami Digital Entertainment, as is the cover art used as the icon (`app/icon_mgr.jpg`). This repository contains no other assets or program code from the original game; users must
-provide their own legally obtained copy. Running homebrew requires custom firmware, which violates Nintendo's terms of
+Konami Digital Entertainment, as is the cover art in `app/icon_mgr.jpg` (from mgr-nx-deko). Users must provide their
+own legally obtained copy of the game. Running homebrew requires custom firmware, which violates Nintendo's terms of
 service and can get a console banned.
 
 Licensed under the GNU GPL v3 (see [LICENSE](LICENSE)), as the port it derives from.
-
-## Support me
-
-Buy me a coffee to help fund the next projects: **[ko-fi.com/tuannguyen48448](https://ko-fi.com/tuannguyen48448)**
-
-<a href="https://ko-fi.com/tuannguyen48448"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a>

@@ -9,7 +9,7 @@
 set -euo pipefail
 ELF=${1:?usage: $0 <file.elf>}
 DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
-NAND_GUARD=${NAND_GUARD:-$HOME/kaihen-ports/tools/nand-guard.sh}
+NAND_GUARD=${NAND_GUARD:-$(dirname "$0")/nand-guard.sh}
 
 [ -x "$NAND_GUARD" ] || { echo "check-elf: $NAND_GUARD not found (set NAND_GUARD)" >&2; exit 1; }
 "$NAND_GUARD" "$ELF"
