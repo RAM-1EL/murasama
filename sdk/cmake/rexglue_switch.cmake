@@ -43,7 +43,7 @@ if(NOT TARGET rex::nvk)
     # silently linked it instead of REXGLUE_SWITCH_NVK_SDK's (nfsmw, Mesa 26.2.2), so the renderer's driver paths
     # (patch_nvk_set4, the nvk_switch_draw contract) stayed off. Found by banjo-nx; check the ELF with
     # `strings -n 8 out/nx/sa2 | grep -m1 "Mesa 26"`.
-    if(REXGLUE_PLATFORM_SWITCH2)
+    if(REXGLUE_PLATFORM_SWITCH2 AND NOT REXGLUE_SWITCH_NO_NVK)
         # Switch 2: OunceVK. Its libvulkan.a is a linker script (-louncevk -lstdc++ -lm): no expat or zstd.
         target_link_libraries(rexglue_switch_nvk INTERFACE "${REXGLUE_SWITCH_NVK_SDK}/lib/libvulkan.a" z nx stdc++ m)
     elseif(REXGLUE_SWITCH_NO_NVK)

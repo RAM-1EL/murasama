@@ -57,7 +57,7 @@ REXCVAR_DEFINE_BOOL(sa2_renut_gamma_ramp, true, "SA2/Renderer",
                     "Renut's renderer: apply the game's display gamma ramp at scan-out, as the Xbox 360's display "
                     "controller, the emulated GPU and the native renderer do (off: the frame as rendered, lighter)");
 
-#if defined(__SWITCH2__)
+#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
 #include "host_shaders/present_easu_ps.spirv.h"
 #include "host_shaders/present_rcas_ps.spirv.h"
 #include "host_shaders/present_easu_h_ps.spirv.h"
@@ -302,7 +302,7 @@ constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::R8G8B8A8_UNO
 constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 #endif
 
-#if defined(__SWITCH2__)
+#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
 // FSR 1's two pipelines and its intermediate target, made on first use. A target given up (the output's size changed:
 // docked <-> handheld) is kept until the frames that may still read it are done.
 struct FsrState {
@@ -715,7 +715,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   const uint32_t out_h = s.swap_chain->getHeight();
 
   const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
-#if defined(__SWITCH2__)
+#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
   const bool fsr = scan_out && RecordFsrEasu(s, *image, out_w, out_h);
 #endif
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -733,7 +733,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (!covers)
     cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
-#if defined(__SWITCH2__)
+#if defined(__SWITCH2__) && !defined(PLUME_DEKO3D)  // FSR 1: Vulkan (OunceVK) only
   if (fsr)
     RecordFsrRcas(s, *image, out_w, out_h);
   else

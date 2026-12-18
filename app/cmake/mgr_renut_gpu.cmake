@@ -43,7 +43,7 @@ endif()
 # The Switch build is a cross build on a Windows host: Renut's XenosRecomp (a host tool) cannot be built with the
 # console's compiler. Its shader cache comes from a PC build of the same tree (tools/renut_switch_shader_cache.py
 # writes a copy without the DXIL arrays, which only Windows reads).
-if(REXGLUE_PLATFORM_SWITCH2)
+if(REXGLUE_PLATFORM_SWITCH2 AND NOT MGR_DRAKO3D)
     # Switch 2 port (kaiHEN): no deko3d in ounce-devkit and a newer GPU, so Renut draws through plume's Vulkan back end
     # on OunceVK (libvulkan.a of the Switch 2 portlibs, VK_NN_vi_surface). Shaders: the SPIR-V cache only
     # (switch2/host_shaders.sh writes app/out/renut_switch from the player's own data000.cpk); host shaders: DXC SPIR-V.
@@ -85,10 +85,22 @@ elseif(REXGLUE_PLATFORM_SWITCH)
     set(PLUME_DEKO3D ON CACHE BOOL "deko3d back end (Switch)" FORCE)
     # The host shaders' deko3d blobs (gpu.cmake renut_host_shader) need the PC tools tools/deko3d_build_tools.sh builds.
     set(BANJO_DEKO3D_HOST_SHADERS ON)
+    if(REXGLUE_PLATFORM_SWITCH2)
+        # Switch 2 drako3d build (MGR_DRAKO3D): drako3d from libounce for deko3d, uam2rt (glslang -> SPIR-V -> DKSH
+        # for the Switch 2 GPU) on the console in uam's place (switch2/drako), uam2 for the host shaders; SPIRV-Cross
+        # built on Linux into out/deko3d_tools/spirv-cross-build.
+        set(PLUME_DEKO3D_DRAKO ON CACHE BOOL "" FORCE)
+        set(PLUME_DRAKO_DIR "${CMAKE_SOURCE_DIR}/../switch2/drako" CACHE PATH "" FORCE)
+        set(PLUME_DRAKO_GLSLANG_PREFIX "${CMAKE_SOURCE_DIR}/../out/shaderkit-switch2/prefix" CACHE PATH "" FORCE)
+        set(BANJO_DEKO3D_SPIRV_CROSS "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-build/spirv-cross" CACHE FILEPATH
+            "SPIRV-Cross for the deko3d host shaders" FORCE)
+        set(BANJO_DEKO3D_UAM "${DEVKITPRO}/tools/bin/uam2" CACHE FILEPATH "uam2 for the drako3d host shaders" FORCE)
+    else()
     set(BANJO_DEKO3D_SPIRV_CROSS "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-build/spirv-cross.exe" CACHE FILEPATH
         "SPIRV-Cross for the deko3d host shaders (tools/deko3d_build_tools.sh)")
     set(BANJO_DEKO3D_UAM "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/uam-build/uam.exe" CACHE FILEPATH
         "uam (thirdparty/uam built for the PC) for the deko3d host shaders (tools/deko3d_build_tools.sh)")
+    endif()
     foreach(_banjo_tool BANJO_DEKO3D_SPIRV_CROSS BANJO_DEKO3D_UAM)
         if(NOT EXISTS "${${_banjo_tool}}")
             message(FATAL_ERROR "No ${${_banjo_tool}}: run tools/deko3d_build_tools.sh first")
@@ -150,7 +162,7 @@ target_include_directories(mgr_renut_gpu PRIVATE
     # banjo_renut_tuning.cpp: the Switch thread helpers (threading_switch.h, through src/me/me_platform_compat.h).
     "${REXSDK_DIR}/src/core")
 target_link_libraries(mgr_renut_gpu PRIVATE rex::runtime)
-if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_PLATFORM_SWITCH2)
+if(REXGLUE_PLATFORM_SWITCH AND PLUME_DEKO3D)
     # banjo-nx (2026-10-17): the deko3d back end's glue and the game shaders' GLSL package (docs/deko3d-renderer.md).
     target_sources(mgr_renut_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_deko3d.cpp")
     if(NOT MGR_RENUT_RELEASE_SHADERS OR EXISTS "${BANJO_DEKO3D_GLSL_CPP}")
@@ -167,7 +179,7 @@ if(COMMAND rexglue_apply_target_settings)
     rexglue_apply_target_settings(mgr_renut_gpu)
 endif()
 renut_gpu_setup(mgr_renut_gpu)
-if(REXGLUE_PLATFORM_SWITCH2 AND MGR_SD_SHADERS)
+if(REXGLUE_PLATFORM_SWITCH2 AND NOT MGR_DRAKO3D AND MGR_SD_SHADERS)
     include("${CMAKE_SOURCE_DIR}/../switch2/shaderkit/shaderkit.cmake")
 endif()
 target_compile_definitions(mgr_renut_gpu PRIVATE MGR_RENUT_RENDERER=1 SA2_RENUT_RENDERER=1)

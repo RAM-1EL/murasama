@@ -44,7 +44,8 @@ def main():
         if r.returncode != 0:
             sys.exit(f'deko3d_host_shader: SPIRV-Cross failed for {a.src}:\n{r.stdout}{r.stderr}')
         try:
-            glsl, _ = deko3d_glsl.convert(open(vk, encoding='utf-8').read(), stage_name, deko3d_glsl.DEFAULT_UBO_MAP)
+            glsl, _ = deko3d_glsl.convert(open(vk, encoding='utf-8').read(), stage_name, deko3d_glsl.DEFAULT_UBO_MAP,
+                                          push_textures=os.environ.get('DEKO3D_PUSH_TEXTURES') == '1')
         except deko3d_glsl.Unsupported as e:
             sys.exit(f'deko3d_host_shader: {a.src}: {e}')
         glsl_path = os.path.join(tmp, a.stem + '.glsl')
@@ -53,7 +54,8 @@ def main():
         r = subprocess.run([a.uam, '-s', stage_name, '-o', dksh, glsl_path], capture_output=True, text=True)
         if r.returncode != 0 or not os.path.isfile(dksh):
             sys.exit(f'deko3d_host_shader: uam failed for {a.src}:\n{r.stdout}{r.stderr}')
-        warnings = [l for l in (r.stdout + r.stderr).split('\n') if 'warning' in l.lower()]
+        # (uam2's Mesa frontend: 'used uninitialized' for SPIRV-Cross's loop temporaries assigned before use, harmless)
+        warnings = [l for l in (r.stdout + r.stderr).split('\n') if 'warning' in l.lower() and 'used uninitialized' not in l]
         if warnings:
             sys.exit(f'deko3d_host_shader: uam warns for {a.src} (fix the shader):\n' + '\n'.join(warnings))
         code = open(dksh, 'rb').read()
