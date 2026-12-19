@@ -42,6 +42,24 @@ struct CacheHeader {
 };
 constexpr uint32_t kFormat = 1;
 
+// MGR_DRAKO3D: the game shaders' GLSL for uam2rt, in tools/deko3d_shader_package.py's format (the renderer's
+// banjo_renut_deko3d.cpp reads it), without a dictionary: one zstd frame per shader. check (the format's two reserved
+// words) is XXH3_64 of everything after the header, for sd_shaders.cpp.
+#pragma pack(push, 1)
+struct PackageHeader {
+  char magic[4];  // "BDKG"
+  uint32_t version;  // 1
+  uint32_t count, dictSize, tableOffset, dataOffset;
+  uint64_t check;
+};
+struct PackageEntry {
+  uint64_t hash;
+  uint32_t offset, compressedSize, size, stage;  // stage: 0 vertex, 4 fragment (DkStage)
+  uint32_t boolMask[8];  // the boolean specialization constants (ids 1000..1255) the shader has
+};
+#pragma pack(pop)
+static_assert(sizeof(PackageHeader) == 32 && sizeof(PackageEntry) == 56, "tools/deko3d_shader_package.py's format");
+
 // The stages, for the progress callback.
 enum Stage { kStageScan = 0, kStageTranslate = 1, kStageWrite = 2 };
 
@@ -50,8 +68,13 @@ struct Options {
   // Runs work(0) .. work(threads - 1) at once and returns when all have returned; empty: std::thread. The console's
   // own threads (stack size, cores) come from here.
   std::function<void(unsigned threads, const std::function<void(unsigned)> &work)> parallel;
-  // Host tests: per shader, <dumpDir>/<ps|vs>_<hash>.hlsl (as glslang reads it), .raw.spv (glslang), .spv (final).
+  // Host tests: per shader, <dumpDir>/<ps|vs>_<hash>.hlsl (as glslang reads it), .raw.spv (glslang), .spv (final),
+  // and with deko3dPackage .glsl (what uam2rt compiles).
   std::string dumpDir;
+  // MGR_DRAKO3D: the shaders made for deko3d (-DBANJO_DEKO3D, no Y inversion), and their GLSL for uam2rt written to
+  // this package before the cache file (SPIRV-Cross, then tools/deko3d_glsl.py's conversion: deko3d_glsl.h). The
+  // cache's SPIR-V is then the deko3d one, which the deko3d back end does not read. Empty: the Vulkan build's cache.
+  std::string deko3dPackage;
 };
 
 // The CPK's size and modification time folded into one number: a cache made from another copy is made again.

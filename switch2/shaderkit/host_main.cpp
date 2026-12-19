@@ -1,20 +1,24 @@
 // Host test of shaderkit: the console's shader cache built on the PC, with per-shader dumps to compare against the
 // glslangValidator chain (switch2/glslang-test).
-//   shaderkit_host <game_root> <out.bin> [dump dir] [threads]
+//   shaderkit_host <game_root> <out.bin> [dump dir] [threads] [deko3d package]
+// (a dump dir of "-" dumps nothing; with a package path, the drako3d build's shaders: Options::deko3dPackage)
 #include "shaderkit.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <thread>
 
 int main(int argc, char **argv) {
   if (argc < 3) {
-    fprintf(stderr, "usage: %s <game_root> <out.bin> [dump dir] [threads]\n", argv[0]);
+    fprintf(stderr, "usage: %s <game_root> <out.bin> [dump dir] [threads] [deko3d package]\n", argv[0]);
     return 1;
   }
   shaderkit::Options options;
-  if (argc > 3)
+  if (argc > 3 && std::string(argv[3]) != "-")
     options.dumpDir = argv[3];
+  if (argc > 5)
+    options.deko3dPackage = argv[5];
   options.threads = argc > 4 ? unsigned(atoi(argv[4])) : std::thread::hardware_concurrency();
   int last = -1;
   std::string error;

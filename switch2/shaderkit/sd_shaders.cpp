@@ -48,19 +48,51 @@ namespace mgr::sd_shaders {
 namespace {
 
 std::string g_cpk;     // <game_root>/media/data000.cpk
-std::string g_file;    // <NRO folder>/cache/mgr_shaders.bin
+std::string g_file;    // <NRO folder>/cache/mgr_shaders.bin (mgr_shaders_drako.bin)
 std::vector<uint8_t> g_data;  // the loaded file, kept for the life of the process
+#if defined(MGR_SD_DEKO3D)
+std::string g_package;          // <NRO folder>/cache/deko3d_glsl.bin
+std::vector<uint8_t> g_glsl;    // the loaded package, kept for the life of the process
+#endif
+
+std::vector<uint8_t> ReadAll(const std::string &path) {
+  std::vector<uint8_t> data;
+  std::unique_ptr<FILE, int (*)(FILE *)> f(std::fopen(path.c_str(), "rb"), std::fclose);
+  if (!f)
+    return data;
+  uint8_t buffer[1 << 16];
+  for (size_t n; (n = std::fread(buffer, 1, sizeof(buffer), f.get())) > 0;)
+    data.insert(data.end(), buffer, buffer + n);
+  return data;
+}
+
+#if defined(MGR_SD_DEKO3D)
+// The package, made with the table (Build writes it first): one entry per shader, checked from end to end.
+bool LoadPackage(uint32_t shaders, std::string &why) {
+  std::vector<uint8_t> data = ReadAll(g_package);
+  shaderkit::PackageHeader h{};
+  if (data.size() < sizeof(h))
+    return why = g_package + ": missing or too short", false;
+  std::memcpy(&h, data.data(), sizeof(h));
+  if (std::memcmp(h.magic, "BDKG", 4) != 0 || h.version != 1 || h.dictSize != 0 ||
+      h.tableOffset != sizeof(h) || h.count != shaders ||
+      uint64_t(h.tableOffset) + uint64_t(h.count) * sizeof(shaderkit::PackageEntry) > h.dataOffset ||
+      h.dataOffset > data.size())
+    return why = g_package + ": another format or another table's", false;
+  if (XXH3_64bits(data.data() + sizeof(h), data.size() - sizeof(h)) != h.check)
+    return why = g_package + ": damaged", false;
+  g_glsl = std::move(data);
+  REXLOG_INFO("[sd-shaders] {}: {} shaders, {} KB", g_package, h.count, g_glsl.size() >> 10);
+  return true;
+}
+#endif
 std::atomic<bool> g_ready{false};
 
 // The file, checked from end to end: anything else (another CPK, another format, a cut-off write) is built again.
 bool Load(std::string &why) {
-  std::unique_ptr<FILE, int (*)(FILE *)> f(std::fopen(g_file.c_str(), "rb"), std::fclose);
-  if (!f)
+  std::vector<uint8_t> data = ReadAll(g_file);
+  if (data.empty())
     return why = "no file", false;
-  std::vector<uint8_t> data;
-  uint8_t buffer[1 << 16];
-  for (size_t n; (n = std::fread(buffer, 1, sizeof(buffer), f.get())) > 0;)
-    data.insert(data.end(), buffer, buffer + n);
   shaderkit::CacheHeader h{};
   if (data.size() < sizeof(h))
     return why = "too short", false;
@@ -78,6 +110,10 @@ bool Load(std::string &why) {
     return why = "wrong size", false;
   if (XXH3_64bits(data.data() + sizeof(h), data.size() - sizeof(h)) != h.check)
     return why = "damaged", false;
+#if defined(MGR_SD_DEKO3D)
+  if (!LoadPackage(h.entryCount, why))
+    return false;
+#endif
   g_data = std::move(data);
   uint8_t *p = g_data.data() + sizeof(h);
   g_shaderCacheEntries = reinterpret_cast<ShaderCacheEntry *>(p);
@@ -134,7 +170,12 @@ void Parallel(unsigned count, const std::function<void(unsigned)> &work) {
 
 void Init(const std::string &game_root) {
   g_cpk = (std::filesystem::path(game_root) / "media" / "data000.cpk").string();
+#if defined(MGR_SD_DEKO3D)
+  g_file = (rex::filesystem::GetExecutableFolder() / "cache" / "mgr_shaders_drako.bin").string();
+  g_package = (rex::filesystem::GetExecutableFolder() / "cache" / "deko3d_glsl.bin").string();
+#else
   g_file = (rex::filesystem::GetExecutableFolder() / "cache" / "mgr_shaders.bin").string();
+#endif
   std::string why;
   if (!Load(why))
     REXLOG_INFO("[sd-shaders] {}: {}; the shaders are built from {} before the game starts", g_file, why, g_cpk);
@@ -143,6 +184,16 @@ void Init(const std::string &game_root) {
 bool Ready() {
   return g_ready.load(std::memory_order_acquire);
 }
+
+#if defined(MGR_SD_DEKO3D)
+bool Deko3DPackage(const uint8_t *&data, size_t &size) {
+  if (!Ready())
+    return false;
+  data = g_glsl.data();
+  size = g_glsl.size();
+  return true;
+}
+#endif
 
 std::string PipelineTag() {
   char tag[96];
@@ -156,6 +207,9 @@ bool Build(const std::function<void(int, size_t, size_t)> &progress, std::string
   std::error_code ec;
   std::filesystem::create_directories(std::filesystem::path(g_file).parent_path(), ec);
   shaderkit::Options options;
+#if defined(MGR_SD_DEKO3D)
+  options.deko3dPackage = g_package;
+#endif
 #if defined(__SWITCH__)
   options.threads = 3;
   options.parallel = Parallel;

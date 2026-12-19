@@ -2,12 +2,18 @@
 # shaderkit's libraries and the host test tool.
 #
 #   switch2/shaderkit/build.sh fetch    glslang 15.1.0 with the SPIRV-Tools and SPIRV-Headers commits of its
-#                                       known_good.json (the versions validated on the console), in out/shaderkit-src
+#                                       known_good.json (the versions validated on the console), in out/shaderkit-src,
+#                                       and SPIRV-Cross for the drako3d build (switch2/drako3d_shaders.sh's commit)
 #   switch2/shaderkit/build.sh host     the libraries for the PC and out/shaderkit-host/shaderkit_host
 #   switch2/shaderkit/build.sh switch2  the libraries for the console, in out/shaderkit-switch2/prefix
+#   switch2/shaderkit/build.sh deko3d-test <SPIR-V dir> <spirv-cross GLSL dir> <deko3d_glsl.py GLSL dir>
+#                                       out/shaderkit-host/deko3d_test: deko3d_glsl.cpp against the Python tools
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SRC=$ROOT/out/shaderkit-src/glslang
+SX=$ROOT/out/deko3d_tools/spirv-cross-src
+SX_COMMIT=41c2648c7d1d45b9c97922af2f6ad75e26802c29
+SX_FILES=(spirv_cross spirv_parser spirv_cross_parsed_ir spirv_cfg spirv_glsl)
 XR=$ROOT/app/thirdparty/reblue-XenosRecomp
 JOBS=${JOBS:-7}
 
@@ -22,6 +28,24 @@ fetch() {
     }
     clone SPIRV-Tools 4d2f0b40bfe290dea6c6904dafdf7fd8328ba346 "$SRC/External/spirv-tools"
     clone SPIRV-Headers 3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b "$SRC/External/spirv-tools/external/spirv-headers"
+    if [ ! -d "$SX/.git" ]; then
+        mkdir -p "$SX"
+        (cd "$SX" && git init -q && git remote add origin https://github.com/KhronosGroup/SPIRV-Cross.git &&
+         git fetch -q --depth 1 origin "$SX_COMMIT" && git checkout -q FETCH_HEAD)
+    fi
+    [ "$(git -C "$SX" rev-parse HEAD)" = "$SX_COMMIT" ] || { echo "$SX is not at $SX_COMMIT" >&2; exit 1; }
+}
+
+deko3d_test() {  # SPIR-V dir, spirv-cross GLSL dir, deko3d_glsl.py GLSL dir
+    local B=$ROOT/out/shaderkit-host OBJ=$ROOT/out/shaderkit-host/sx
+    mkdir -p "$OBJ"
+    for f in "${SX_FILES[@]}"; do
+        [ "$OBJ/$f.o" -nt "$SX/$f.cpp" ] || g++ -O2 -std=c++17 -w -c "$SX/$f.cpp" -o "$OBJ/$f.o"
+    done
+    g++ -O2 -std=c++20 -Wall -I"$SX" -I"$ROOT/switch2/shaderkit" "$ROOT/switch2/shaderkit/deko3d_glsl.cpp" \
+        "$ROOT/switch2/shaderkit/deko3d_spirv.cpp" "$ROOT/switch2/shaderkit/deko3d_test.cpp" "$OBJ"/*.o -o "$B/deko3d_test"
+    "$B/deko3d_test" spirv "$1" "$2"
+    "$B/deko3d_test" "$2" "$3"
 }
 
 libs() {  # build dir, extra cmake arguments...
@@ -47,10 +71,15 @@ host() {
     g++ "${CXXFLAGS[@]}" -fno-strict-aliasing -w -include "$XR/XenosRecomp/pch.h" -c "$OBJ/shader_recompiler.cpp" \
         -o "$OBJ/recomp.o"
     g++ "${CXXFLAGS[@]}" -c "$XR/thirdparty/smol-v/source/smolv.cpp" -o "$OBJ/smolv.o"
-    g++ "${CXXFLAGS[@]}" -Wall -include "$XR/XenosRecomp/pch.h" -c "$ROOT/switch2/shaderkit/shaderkit.cpp" -o "$OBJ/shaderkit.o"
     python3 -I "$ROOT/switch2/shaderkit/embed_common.py" "$XR/XenosRecomp/shader_common.h" "$OBJ/shaderkit_common.cpp"
     g++ "${CXXFLAGS[@]}" -I"$ROOT/switch2/shaderkit" -c "$OBJ/shaderkit_common.cpp" -o "$OBJ/common.o"
     g++ "${CXXFLAGS[@]}" -Wall -c "$ROOT/switch2/shaderkit/host_main.cpp" -o "$OBJ/main.o"
+    # The drako3d conversion (Options::deko3dPackage), with SPIRV-Cross.
+    g++ "${CXXFLAGS[@]}" -DSHADERKIT_DEKO3D=1 -I"$SX" -Wall -include "$XR/XenosRecomp/pch.h" \
+        -c "$ROOT/switch2/shaderkit/shaderkit.cpp" -o "$OBJ/shaderkit.o"
+    g++ "${CXXFLAGS[@]}" -I"$SX" -Wall -c "$ROOT/switch2/shaderkit/deko3d_glsl.cpp" -o "$OBJ/deko3d_glsl.o"
+    g++ "${CXXFLAGS[@]}" -I"$SX" -Wall -c "$ROOT/switch2/shaderkit/deko3d_spirv.cpp" -o "$OBJ/deko3d_spirv.o"
+    for f in "${SX_FILES[@]}"; do g++ -O2 -std=c++17 -w -c "$SX/$f.cpp" -o "$OBJ/sx_$f.o"; done
     g++ -o "$B/shaderkit_host" "$OBJ"/*.o -L"$P/lib" -lglslang -lglslang-default-resource-limits \
         -lSPIRV-Tools-opt -lSPIRV-Tools /usr/lib/x86_64-linux-gnu/libzstd.so.1 -lpthread
     echo "$B/shaderkit_host"
@@ -92,6 +121,7 @@ switch2() {
 case "${1:-}" in
     fetch) fetch ;;
     host) fetch; host ;;
+    deko3d-test) fetch; deko3d_test "$2" "$3" "$4" ;;
     switch2) fetch; switch2 ;;
-    *) echo "usage: $0 fetch|host|switch2" >&2; exit 1 ;;
+    *) echo "usage: $0 fetch|host|switch2|deko3d-test" >&2; exit 1 ;;
 esac
