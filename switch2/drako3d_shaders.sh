@@ -3,7 +3,8 @@
 # Run after switch2/setup.sh (its host_shaders.sh step extracts the shader containers from your own data000.cpk and
 # builds XenosRecomp):
 #
-#   switch2/drako3d_shaders.sh
+#   switch2/drako3d_shaders.sh          the tools, then the package (an NRO with the game shaders built in)
+#   switch2/drako3d_shaders.sh --tools  steps 1 and 2 only: what the release build (-DMGR_SD_SHADERS=ON) needs
 #
 # Steps:
 #   1. SPIRV-Cross (a PC tool) built into out/deko3d_tools/spirv-cross-build
@@ -13,7 +14,7 @@
 #   4. tools/deko3d_shaders.py --no-uam (SPIR-V -> uam GLSL), tools/deko3d_glsl_opt.py, tools/deko3d_shader_package.py
 #      -> app/out/renut_switch/deko3d_glsl.bin + deko3d_glsl_switch.cpp
 # The console compiles that GLSL to DKSH with uam2rt on first use. Everything written here is game data: an NRO built
-# with it is for your own use only (MGR_SD_SHADERS, the release scheme, is OunceVK only for now).
+# with it is for your own use only. The release build (-DMGR_SD_SHADERS=ON) needs no package: the console makes it.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -24,10 +25,14 @@ JOBS=${JOBS:-$(nproc)}
 CONTAINERS=out/mgr-deko-shaders/containers
 RECOMP=out/xenos_recomp/XenosRecomp/XenosRecomp
 EA=app/out/pc-me/renut_gpu/early_alpha_hlsl
-for need in "$CONTAINERS" "$RECOMP" "$EA"; do
-    [ -e "$need" ] || { echo "no $need: run switch2/setup.sh (host_shaders.sh) first" >&2; exit 1; }
-done
-command -v zstd >/dev/null || { echo "zstd is needed (apt install zstd)" >&2; exit 1; }
+TOOLS_ONLY=0
+[ "${1:-}" = "--tools" ] && TOOLS_ONLY=1
+if [ $TOOLS_ONLY = 0 ]; then
+    for need in "$CONTAINERS" "$RECOMP" "$EA"; do
+        [ -e "$need" ] || { echo "no $need: run switch2/setup.sh (host_shaders.sh) first" >&2; exit 1; }
+    done
+    command -v zstd >/dev/null || { echo "zstd is needed (apt install zstd)" >&2; exit 1; }
+fi
 
 TOOLS=out/deko3d_tools
 if [ ! -x "$TOOLS/spirv-cross-build/spirv-cross" ]; then
@@ -39,6 +44,7 @@ if [ ! -x "$TOOLS/spirv-cross-build/spirv-cross" ]; then
     ninja -C "$TOOLS/spirv-cross-build" spirv-cross
 fi
 [ -f out/shaderkit-switch2/prefix/lib/libglslang.a ] || { switch2/shaderkit/build.sh fetch && switch2/shaderkit/build.sh switch2; }
+[ $TOOLS_ONLY = 1 ] && { switch2/shaderkit/build.sh fetch; echo "drako3d tools ready"; exit 0; }
 
 SPV=out/mgr-deko-shaders/spirv
 rm -rf "$SPV" out/mgr-deko-shaders/renut_gpu
