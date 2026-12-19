@@ -27,9 +27,21 @@ Murasama translates the game's shaders on the console from your own files.
 
 Each keeps its own saves; the DLC build starts from a copy of the base build's at its first start.
 
-Both draw through drako3d. `murasama-vulkan.nro` and `murasama-dlc-vulkan.nro` are the same games drawn through
-Vulkan, as in 1.0.0: keep them in case drako3d misbehaves on your console. They share the folder, the game and the
-saves with the drako3d NROs.
+### drako3d and Vulkan
+
+Since 1.1.0, `murasama.nro` and `murasama-dlc.nro` draw through **drako3d**, the renderer Pyro1992 wrote for
+Murasama: it drives the Switch 2 GPU through deko3d, a lighter API made for the console, instead of the
+general-purpose Vulkan driver. It is the recommended build: smoother and with less input lag (see Status).
+
+`murasama-vulkan.nro` and `murasama-dlc-vulkan.nro` are the same games drawn through **Vulkan**, exactly as in 1.0.0.
+drako3d is new and has been tested on one console only: if it misbehaves on yours (wrong graphics, crashes), play the
+Vulkan NROs and report the problem with your `logs/` folder.
+
+**Switching between them:**
+- **Your saves stay**: both read the same saves (`mgr/`, or `mgr-dlc/` for the DLC build), whichever NRO you start.
+- **Each one has its own shaders.** The first time you start one, it makes them: about a minute behind a progress
+  screen, then a few moments of stutter while you play, the first time each effect is seen. They are kept on the SD
+  card, so it happens once for each build: after that, switching back and forth costs nothing.
 
 ## Status
 
@@ -167,7 +179,8 @@ It needs ounce-devkit's `libdrako3d.a`, `libuam2rt.a` and `uam2` (`-DBANJO_DEKO3
 ## Credits
 
 - **[mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)** by tuancapoo — the Switch port Murasama is built on.
-- **Pyro1992** — the drako3d renderer and its FSR 1.
+- **Pyro1992** — the drako3d renderer and its FSR 1. A big thank-you to him: his renderer halved the GPU time and
+  made Murasama smoother. This release is dedicated to him.
 - **[drako3d](https://github.com/ouncebrew/drako3d)** and **[uam2](https://github.com/ouncebrew/uam2)** by fincs and
   PalindromicBreadLoaf — deko3d and its shader compiler for the Switch 2.
 - **[sa2-nx](https://github.com/chanseyisthebest/sa2-nx)** — the Switch port mgr-nx-deko is built on.
