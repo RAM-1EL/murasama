@@ -5,8 +5,9 @@
 **Metal Gear Rising: Revengeance (Xbox 360) on the Nintendo Switch 2**, as a homebrew for
 [kaiHEN](https://github.com/ouncebrew/kaihen). Murasama is a Switch 2 port of
 [mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko), the static recompilation of the Xbox 360 game built with
-[ReXGlue](https://github.com/rexglue/rexglue-sdk). Its renderer draws through **drako3d** (deko3d on the Switch 2
-GPU, by Pyro1992) or through OunceVK (Vulkan), and its files stay on the SD card.
+[ReXGlue](https://github.com/rexglue/rexglue-sdk). Its renderer draws through **drako3d** (the Switch 2 version of
+deko3d, the Switch homebrew's low-level graphics API; Murasama's drako3d renderer is by Pyro1992) or through OunceVK
+(Vulkan), and its files stay on the SD card.
 
 It is not an emulator: the game's PowerPC program was translated to C++ ahead of time and compiled for the console.
 
@@ -29,9 +30,9 @@ Each keeps its own saves; the DLC build starts from a copy of the base build's a
 
 ### drako3d and Vulkan
 
-Since 1.1.0, `murasama.nro` and `murasama-dlc.nro` draw through **drako3d**, the renderer Pyro1992 wrote for
-Murasama: it drives the Switch 2 GPU through deko3d, a lighter API made for the console, instead of the
-general-purpose Vulkan driver. It is the recommended build: smoother and with less input lag (see Status).
+Since 1.1.0, `murasama.nro` and `murasama-dlc.nro` draw through the renderer Pyro1992 wrote for Murasama
+on **drako3d**, the Switch 2 version of deko3d (the Switch homebrew's low-level graphics API): the game talks to the
+GPU directly instead of through the general-purpose Vulkan driver. It is the recommended build: smoother and with less input lag (see Status).
 
 `murasama-vulkan.nro` and `murasama-dlc-vulkan.nro` are the same games drawn through **Vulkan**, exactly as in 1.0.0.
 drako3d is new and has been tested on one console only: if it misbehaves on yours (wrong graphics, crashes), play the
