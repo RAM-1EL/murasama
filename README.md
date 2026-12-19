@@ -5,7 +5,8 @@
 **Metal Gear Rising: Revengeance (Xbox 360) on the Nintendo Switch 2**, as a homebrew for
 [kaiHEN](https://github.com/ouncebrew/kaihen). Murasama is a Switch 2 port of
 [mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko), the static recompilation of the Xbox 360 game built with
-[ReXGlue](https://github.com/rexglue/rexglue-sdk): its renderer runs on OunceVK (Vulkan), its files on the SD card.
+[ReXGlue](https://github.com/rexglue/rexglue-sdk). Its renderer draws through **drako3d** (deko3d on the Switch 2
+GPU, by Pyro1992) or through OunceVK (Vulkan), and its files stay on the SD card.
 
 It is not an emulator: the game's PowerPC program was translated to C++ ahead of time and compiled for the console.
 
@@ -17,7 +18,7 @@ Murasama translates the game's shaders on the console from your own files.
 > and carries risks, up to bricking the console. Murasama is checked to write only to the SD card, never to the
 > console's storage, but it comes with no warranty of any kind (see [LICENSE](LICENSE)).
 
-## Two builds
+## Builds
 
 | NRO | Branch | |
 |---|---|---|
@@ -26,13 +27,22 @@ Murasama translates the game's shaders on the console from your own files.
 
 Each keeps its own saves; the DLC build starts from a copy of the base build's at its first start.
 
+Both draw through drako3d. `murasama-vulkan.nro` and `murasama-dlc-vulkan.nro` are the same games drawn through
+Vulkan, as in 1.0.0: keep them in case drako3d misbehaves on your console. They share the folder, the game and the
+saves with the drako3d NROs.
+
 ## Status
 
 - **A steady 60 FPS about 95 % of the time**, in handheld mode, rendered at 720p and upscaled to 1080p by FSR 1.
   Only truly huge Blade Mode cuts (dozens of pieces at once) bring a few dropped frames, and only for a moment.
+- **drako3d against Vulkan**, same scenes on the same console: the GPU takes about half the time and is never waited
+  for, fewer frames miss the screen's refresh (15 % against 24 %, and 15 % against 36 % in a heavy fight of the
+  DLC build), and the input reaches the screen sooner (19-20 ms against 23-30 ms). The worst drops are the game's own
+  work (physics, cuts), the same in both.
 - **First start: about a minute** behind a progress screen, while the shaders are translated
-  (`cache/mgr_shaders.bin`, made once). After that, short hitches the first time an effect or a place is seen, while
-  the console builds its pipelines; they are kept for the next starts (`renut_pipelines.bin`).
+  (`cache/`, made once). Then, while you play the first few times, a moment of dropped frames the first time an
+  effect is seen, while the console compiles it; the result is kept for the next starts (`deko3d_shaders.bin`, or
+  `renut_pipelines.bin` for the Vulkan NROs).
 - Tested on one console, base game and DLC. A rare crash at launch remains: start the game again.
 
 Problems: please report them with the `logs/` folder of the game's SD folder.
@@ -71,17 +81,19 @@ Problems: please report them with the `logs/` folder of the game's SD folder.
    python3 tools/mgr_dlc_card.py <folder with your DLC packages> mgr-dlc
    ```
 
-The title update and the DLC add no shader: both builds use the same `cache/mgr_shaders.bin`.
+The title update and the DLC add no shader: both builds use the same translated shaders in `cache/`.
 
 ```
 sdmc:/switch/murasama/
 ├── murasama.nro
 ├── murasama-dlc.nro
+├── murasama-vulkan.nro, murasama-dlc-vulkan.nro   optional
 ├── game_root/        your game (default.xex, media/)
 ├── update/           your title update (default.xexp, patch_data/), DLC build only
 ├── mgr/              saves of murasama.nro (made by the game)
 ├── mgr-dlc/          saves and DLC of murasama-dlc.nro
 ├── cache/            the translated shaders (made at the first start)
+├── deko3d_shaders.bin   the compiled shaders (drako3d, filled while you play)
 └── logs/
 ```
 
@@ -107,7 +119,7 @@ Everything is set for the best result: no settings file is needed. `sdmc:/switch
 
 | Setting | Default | |
 |---|---|---|
-| `sa2_render_height_handheld`, `sa2_render_height_docked` | `720` | Internal resolution (`1080` costs frames) |
+| `sa2_render_height_handheld`, `sa2_render_height_docked` | `720` | Internal resolution (`1080` costs frames in heavy scenes, more so with Vulkan) |
 | `renut_fsr` | `true` | FSR 1 upscaling to the screen |
 | `audio_mute` | `false` | |
 
@@ -132,34 +144,39 @@ data and is for your own use only. The release NROs are also built with a profil
 `switch2/pgo_merge.sh`), for a few more FPS. The DLC build (`dlc` branch) adds the title update's code generation:
 see `tu-port/`.
 
-### drako3d build (optional)
+### drako3d build
 
-`-DMGR_DRAKO3D=ON` draws through plume's deko3d back end on **drako3d** (libounce's deko3d API for the Switch 2
-GPU) instead of OunceVK. Shaders are compiled on the console by libounce's **uam2rt** (glslang to SPIR-V to DKSH),
-the host shaders on the PC by `uam2`. FSR 1 works there too, in full precision (EASU, then RCAS).
+`-DMGR_DRAKO3D=ON` (the release NROs) draws through plume's deko3d back end on **drako3d** (libounce's deko3d API
+for the Switch 2 GPU) instead of OunceVK. Shaders are compiled on the console by libounce's **uam2rt** (glslang to
+SPIR-V to DKSH), the host shaders on the PC by `uam2`. FSR 1 works there too, in full precision (EASU, then RCAS).
 
 ```
-switch2/drako3d_shaders.sh            # after setup.sh: SPIRV-Cross, the console's glslang, the game shaders' GLSL package
+switch2/drako3d_shaders.sh --tools    # SPIRV-Cross (PC and console), the console's glslang
 export DEVKITPRO=/opt/devkitpro REXSDK_DIR=$PWD/sdk
 cmake -S app -B out/nx2-drako3d -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR=$PWD/sdk -DREXGLUE_BUILD_HOST_TOOLS=OFF \
-      -DCMAKE_TOOLCHAIN_FILE=$PWD/switch2/cmake/switch2-devkitA64.cmake -DMGR_DRAKO3D=ON
+      -DCMAKE_TOOLCHAIN_FILE=$PWD/switch2/cmake/switch2-devkitA64.cmake -DMGR_DRAKO3D=ON -DMGR_SD_SHADERS=ON
 ninja -C out/nx2-drako3d sa2
 ```
 
-It needs ounce-devkit's `libdrako3d.a`, `libuam2rt.a` and `uam2`. `MGR_SD_SHADERS` is OunceVK only for now: the
-drako3d NRO embeds the game shaders' GLSL made from your own `data000.cpk`, so it holds game data and is for your
-own use only.
+It needs ounce-devkit's `libdrako3d.a`, `libuam2rt.a` and `uam2` (`-DBANJO_DEKO3D_UAM=...` if it is elsewhere than
+`$DEVKITPRO/tools/bin`). With `MGR_SD_SHADERS=ON` the console also makes the GLSL uam2rt compiles, at the first start
+(`cache/deko3d_glsl.bin`): SPIRV-Cross, then a C++ port of `tools/deko3d_glsl.py` (`switch2/shaderkit/deko3d_glsl.cpp`;
+`switch2/shaderkit/build.sh deko3d-test` checks it against the Python tool). Without it, `switch2/drako3d_shaders.sh`
+(no option) makes that package on the PC and the NRO embeds it: game data, for your own use only.
 
 ## Credits
 
 - **[mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)** by tuancapoo — the Switch port Murasama is built on.
+- **Pyro1992** — the drako3d renderer and its FSR 1.
+- **[drako3d](https://github.com/ouncebrew/drako3d)** and **[uam2](https://github.com/ouncebrew/uam2)** by fincs and
+  PalindromicBreadLoaf — deko3d and its shader compiler for the Switch 2.
 - **[sa2-nx](https://github.com/chanseyisthebest/sa2-nx)** — the Switch port mgr-nx-deko is built on.
 - **[ReXGlue](https://github.com/rexglue/rexglue-sdk)** — the static recompiler and runtime.
 - **[Renut](https://github.com/masterspike52/reNut)**, **[plume](https://github.com/renderbag/plume)** — the
   renderer and its graphics abstraction.
 - **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** (reblue fork),
-  **[glslang](https://github.com/KhronosGroup/glslang)**, **[SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)**
-  — the shader translation, on the console.
+  **[glslang](https://github.com/KhronosGroup/glslang)**, **[SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)**,
+  **[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)** — the shader translation, on the console.
 - **[kaiHEN](https://github.com/ouncebrew/kaihen)** and ounce-devkit — homebrew on the Switch 2.
 - Icon: the kanji 斬 in the Yuji Boku font (SIL Open Font License).
 - The libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
