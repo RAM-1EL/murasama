@@ -66,6 +66,27 @@ else()
 endif()
 target_link_libraries(mgr_shaderkit PRIVATE ${_sk_fmt} ${_sk_libs} renut_zstd renut_smolv renut_xxhash)
 
+if(MGR_DRAKO3D)
+    # The drako3d build: each shader's GLSL for uam2rt too (deko3d_glsl.h), through SPIRV-Cross's GLSL back end, the
+    # commit tools/deko3d_shaders.py's spirv-cross is built from (switch2/shaderkit/build.sh fetch).
+    set(MGR_SPIRV_CROSS_SRC "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-src" CACHE PATH
+        "SPIRV-Cross's sources (switch2/shaderkit/build.sh fetch)")
+    set(_sk_sx)
+    foreach(_sk_file spirv_cross spirv_parser spirv_cross_parsed_ir spirv_cfg spirv_glsl)
+        if(NOT EXISTS "${MGR_SPIRV_CROSS_SRC}/${_sk_file}.cpp")
+            message(FATAL_ERROR "MGR_SD_SHADERS: no ${MGR_SPIRV_CROSS_SRC}/${_sk_file}.cpp (run switch2/shaderkit/build.sh fetch)")
+        endif()
+        list(APPEND _sk_sx "${MGR_SPIRV_CROSS_SRC}/${_sk_file}.cpp")
+    endforeach()
+    target_sources(mgr_shaderkit PRIVATE
+        "${MGR_SHADERKIT_DIR}/deko3d_glsl.cpp"
+        "${MGR_SHADERKIT_DIR}/deko3d_spirv.cpp"
+        ${_sk_sx})
+    target_include_directories(mgr_shaderkit PRIVATE "${MGR_SPIRV_CROSS_SRC}")
+    target_compile_definitions(mgr_shaderkit PRIVATE SHADERKIT_DEKO3D=1)
+    set_source_files_properties(${_sk_sx} PROPERTIES COMPILE_FLAGS "-w")
+endif()
+
 # The renderer and the app: the table from the SD card (shader_cache.h, sd_shaders.cpp), the build at the first start
 # (mgr_main.cpp).
 target_compile_definitions(mgr_renut_gpu PRIVATE MGR_SD_SHADERS=1)
@@ -74,4 +95,8 @@ target_link_libraries(mgr_renut_gpu PRIVATE mgr_shaderkit)
 target_compile_definitions(sa2 PRIVATE MGR_SD_SHADERS=1)
 target_include_directories(sa2 PRIVATE "${MGR_SHADERKIT_DIR}")
 target_link_libraries(sa2 PRIVATE mgr_shaderkit)
+if(MGR_DRAKO3D)
+    target_compile_definitions(mgr_renut_gpu PRIVATE MGR_SD_DEKO3D=1)
+    target_compile_definitions(sa2 PRIVATE MGR_SD_DEKO3D=1)
+endif()
 message(STATUS "mgr: MGR_SD_SHADERS: no game shader in the NRO; built from data000.cpk at the first start")

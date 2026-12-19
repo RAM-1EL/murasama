@@ -1,5 +1,8 @@
 // Switch 2 port: the shader cache from the player's own game files (see shaderkit.h).
 #include "shaderkit.h"
+#if defined(SHADERKIT_DEKO3D)
+#include "deko3d_glsl.h"
+#endif
 
 #include "shader_recompiler.h"  // Renut's XenosRecomp (thirdparty/reblue-XenosRecomp, RENUT_RECOMP)
 #include "gpu/shaders/shader_cache.h"
@@ -386,16 +389,21 @@ std::string Prelude() {
 // ---------------------------------------------------------------------------------------------------------------------
 // 4. glslang and the SPIR-V pass
 
-bool Glslang(const std::string &hlsl, bool pixel, std::vector<uint32_t> &spirv, std::string &error) {
+bool Glslang(const std::string &hlsl, bool pixel, bool deko3d, std::vector<uint32_t> &spirv, std::string &error) {
   const EShLanguage stage = pixel ? EShLangFragment : EShLangVertex;
   glslang::TShader shader(stage);
   const char *text = hlsl.c_str();
   shader.setStrings(&text, 1);
   shader.setEntryPoint("main");
-  // glslangValidator -D -V -e main -DRENUT_RECOMP -D__spirv__ [--invert-y]: the same environment.
-  shader.setPreamble("#define RENUT_RECOMP\n#define __spirv__\n");
-  if (!pixel)
-    shader.setInvertY(true);
+  // glslangValidator -D -V -e main -DRENUT_RECOMP -D__spirv__ [--invert-y]: the same environment. For deko3d, as
+  // XenosRecomp's BANJO_DEKO3D_SPIRV_DIR compile: -DBANJO_DEKO3D and D3D's clip space (no Y inversion).
+  if (deko3d) {
+    shader.setPreamble("#define RENUT_RECOMP\n#define __spirv__\n#define BANJO_DEKO3D\n");
+  } else {
+    shader.setPreamble("#define RENUT_RECOMP\n#define __spirv__\n");
+    if (!pixel)
+      shader.setInvertY(true);
+  }
   shader.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
   shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
   shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
@@ -514,9 +522,61 @@ struct Shader {
   std::vector<ShaderVertexInput> inputs;
   std::vector<ShaderLiteral> literals;
   std::string error;
+  // deko3d (Options::deko3dPackage): the GLSL's zstd frame, its size, and the package entry's fields.
+  bool pixel = false;
+  std::vector<uint8_t> glsl;
+  uint32_t glslSize = 0;
+  uint32_t boolMask[8] = {};
 };
 
 void WriteFile(FILE *f, const void *p, size_t n, bool &ok) { ok = ok && fwrite(p, 1, n, f) == n; }
+
+// Written beside, then put in place: a cut-off write never looks like a finished file.
+bool WriteInPlace(const std::string &path, const void *head, size_t headSize, const std::vector<uint8_t> &body,
+                  std::string &error) {
+  const std::string tmp = path + ".tmp";
+  FILE *f = fopen(tmp.c_str(), "wb");
+  if (!f)
+    return error = "cannot write " + tmp, false;
+  bool ok = true;
+  WriteFile(f, head, headSize, ok);
+  WriteFile(f, body.data(), body.size(), ok);
+  ok = fclose(f) == 0 && ok;
+  if (!ok)
+    return remove(tmp.c_str()), error = "write failed: " + tmp, false;
+  remove(path.c_str());  // the SD card's rename does not replace
+  if (rename(tmp.c_str(), path.c_str()) != 0)
+    return error = "cannot rename " + tmp, false;
+  return true;
+}
+
+// The deko3d GLSL package (PackageHeader in shaderkit.h): the entries in hash order, then the frames.
+bool WritePackage(const std::vector<Shader> &shaders, const std::string &path, std::string &error) {
+  std::vector<uint8_t> table, data;
+  for (const Shader &s : shaders) {
+    PackageEntry e{};
+    e.hash = s.hash;
+    e.offset = uint32_t(data.size());
+    e.compressedSize = uint32_t(s.glsl.size());
+    e.size = s.glslSize;
+    e.stage = s.pixel ? 4u : 0u;
+    memcpy(e.boolMask, s.boolMask, sizeof(e.boolMask));
+    table.insert(table.end(), reinterpret_cast<const uint8_t *>(&e), reinterpret_cast<const uint8_t *>(&e) + sizeof(e));
+    data.insert(data.end(), s.glsl.begin(), s.glsl.end());
+    data.resize((data.size() + 7) & ~size_t(7));
+  }
+  PackageHeader h{};
+  memcpy(h.magic, "BDKG", 4);
+  h.version = 1;
+  h.count = uint32_t(shaders.size());
+  h.dictSize = 0;
+  h.tableOffset = sizeof(PackageHeader);
+  h.dataOffset = uint32_t(sizeof(PackageHeader) + table.size());
+  std::vector<uint8_t> body = std::move(table);
+  body.insert(body.end(), data.begin(), data.end());
+  h.check = XXH3_64bits(body.data(), body.size());
+  return WriteInPlace(path, &h, sizeof(h), body, error);
+}
 
 }  // namespace
 
@@ -599,13 +659,47 @@ bool Build(const std::string &gameRoot, const std::string &outPath, const std::s
       const std::string hlsl = HlslForGlslang(recompiler.out);
       std::vector<uint32_t> raw, spirv;
       std::string err;
-      if (!Glslang(hlsl, recompiler.isPixelShader, raw, err)) {
+      const bool deko3d = !options.deko3dPackage.empty();
+      s.pixel = recompiler.isPixelShader;
+      if (!Glslang(hlsl, recompiler.isPixelShader, deko3d, raw, err)) {
         s.error = "glslang: " + err;
         continue;
       }
       if (!PostGlslang(raw, spirv, err)) {
         s.error = err;
         continue;
+      }
+      std::string glsl;
+      if (deko3d) {
+#if !defined(SHADERKIT_DEKO3D)
+        s.error = "this build has no deko3d conversion (SHADERKIT_DEKO3D)";
+        continue;
+#else
+        // SPIRV-Cross, then tools/deko3d_glsl.py's conversion (deko3d_glsl.h), then the frame for the package.
+        std::string vulkan;
+        if (!deko3d::VulkanGlsl(spirv, vulkan, err) ||
+            !deko3d::Convert(deko3d::NormalizeGlslangNames(vulkan), !recompiler.isPixelShader, glsl, err)) {
+          s.error = "deko3d: " + err;
+          continue;
+        }
+        // tools/deko3d_shader_package.py: the boolean specialization constants (ids 1000..1255) the shader has.
+        static constexpr char kDefine[] = "#define SPIRV_CROSS_CONSTANT_ID_";
+        for (size_t at = glsl.find(kDefine); at != std::string::npos; at = glsl.find(kDefine, at + 1)) {
+          size_t i = at + sizeof(kDefine) - 1, id = 0, digits = 0;
+          for (; i < glsl.size() && glsl[i] >= '0' && glsl[i] <= '9' && digits < 9; ++i, ++digits)
+            id = id * 10 + size_t(glsl[i] - '0');
+          if (digits && i < glsl.size() && glsl[i] == ' ' && id >= 1000 && id < 1256)
+            s.boolMask[(id - 1000) / 32] |= 1u << ((id - 1000) % 32);
+        }
+        s.glsl.resize(ZSTD_compressBound(glsl.size()));
+        const size_t n = ZSTD_compress(s.glsl.data(), s.glsl.size(), glsl.data(), glsl.size(), 9);
+        if (ZSTD_isError(n)) {
+          s.error = "deko3d: zstd";
+          continue;
+        }
+        s.glsl.resize(n);
+        s.glslSize = uint32_t(glsl.size());
+#endif
       }
       if (!options.dumpDir.empty()) {
         char stem[64];
@@ -615,6 +709,8 @@ bool Build(const std::string &gameRoot, const std::string &outPath, const std::s
         if (FILE *f = fopen((base + ".hlsl").c_str(), "wb")) { fwrite(hlsl.data(), 1, hlsl.size(), f); fclose(f); }
         if (FILE *f = fopen((base + ".raw.spv").c_str(), "wb")) { fwrite(raw.data(), 4, raw.size(), f); fclose(f); }
         if (FILE *f = fopen((base + ".spv").c_str(), "wb")) { fwrite(spirv.data(), 4, spirv.size(), f); fclose(f); }
+        if (!glsl.empty())
+          if (FILE *f = fopen((base + ".glsl").c_str(), "wb")) { fwrite(glsl.data(), 1, glsl.size(), f); fclose(f); }
       }
       if (!smolv::Encode(spirv.data(), spirv.size() * 4, s.smol, smolv::kEncodeFlagStripDebugInfo)) {
         s.error = "smol-v";
@@ -643,6 +739,9 @@ bool Build(const std::string &gameRoot, const std::string &outPath, const std::s
 
   // 5. The file: entries in hash order (the renderer searches them), as XenosRecomp writes the cache.
   progress(kStageWrite, 0, 1);
+  // deko3d: the GLSL package first, so that a cache file always has its package.
+  if (!options.deko3dPackage.empty() && !WritePackage(shaders, options.deko3dPackage, error))
+    return false;
   std::vector<ShaderCacheEntry> entries;
   std::vector<ShaderVertexInput> inputs;
   std::vector<ShaderLiteral> literals;
@@ -688,20 +787,8 @@ bool Build(const std::string &gameRoot, const std::string &outPath, const std::s
   add(literals.data(), literals.size() * sizeof(ShaderLiteral));
   add(packed.data(), packed.size());
   h.check = XXH3_64bits(body.data(), body.size());
-  // Written beside, then put in place: a cut-off write never looks like a cache.
-  const std::string tmp = outPath + ".tmp";
-  FILE *f = fopen(tmp.c_str(), "wb");
-  if (!f)
-    return error = "cannot write " + tmp, false;
-  bool ok = true;
-  WriteFile(f, &h, sizeof h, ok);
-  WriteFile(f, body.data(), body.size(), ok);
-  ok = fclose(f) == 0 && ok;
-  if (!ok)
-    return remove(tmp.c_str()), error = "write failed: " + tmp, false;
-  remove(outPath.c_str());  // the SD card's rename does not replace
-  if (rename(tmp.c_str(), outPath.c_str()) != 0)
-    return error = "cannot rename " + tmp, false;
+  if (!WriteInPlace(outPath, &h, sizeof h, body, error))
+    return false;
   progress(kStageWrite, 1, 1);
   return true;
 }

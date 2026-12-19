@@ -94,7 +94,11 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         set(PLUME_DRAKO_GLSLANG_PREFIX "${CMAKE_SOURCE_DIR}/../out/shaderkit-switch2/prefix" CACHE PATH "" FORCE)
         set(BANJO_DEKO3D_SPIRV_CROSS "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-build/spirv-cross" CACHE FILEPATH
             "SPIRV-Cross for the deko3d host shaders" FORCE)
-        set(BANJO_DEKO3D_UAM "${DEVKITPRO}/tools/bin/uam2" CACHE FILEPATH "uam2 for the drako3d host shaders" FORCE)
+        # Not forced: -DBANJO_DEKO3D_UAM=... for a uam2 built elsewhere.
+        set(BANJO_DEKO3D_UAM "${DEVKITPRO}/tools/bin/uam2" CACHE FILEPATH "uam2 for the drako3d host shaders")
+        # Switch 2 port: ON = no translated game shader in the NRO: the first start builds the shader table and the
+        # GLSL package from the player's own data000.cpk, into cache/ next to it (switch2/shaderkit, deko3d_glsl.h).
+        option(MGR_SD_SHADERS "Switch 2: game shaders built on the console from data000.cpk (switch2/shaderkit)" OFF)
     else()
     set(BANJO_DEKO3D_SPIRV_CROSS "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-build/spirv-cross.exe" CACHE FILEPATH
         "SPIRV-Cross for the deko3d host shaders (tools/deko3d_build_tools.sh)")
@@ -121,11 +125,17 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         "The deko3d GLSL package's source (tools/deko3d_shader_package.py)" FORCE)
     set(BANJO_RENUT_SHADER_CACHE_CPP "${_sa2_renut_shaders}/shader_cache_switch.cpp" CACHE FILEPATH
         "Renut's shader cache for the Switch build (from a PC build: tools/renut_switch_shader_cache.py)" FORCE)
+    if(MGR_SD_SHADERS)
+        function(banjo_renut_shader_cache_override TARGET)
+            target_sources(${TARGET} PRIVATE "${CMAKE_SOURCE_DIR}/../switch2/shaderkit/sd_shaders.cpp")
+        endfunction()
+    else()
     function(banjo_renut_shader_cache_override TARGET)
 
         target_sources(${TARGET} PRIVATE "${BANJO_RENUT_SHADER_CACHE_CPP}")
         set_source_files_properties("${BANJO_RENUT_SHADER_CACHE_CPP}" PROPERTIES GENERATED TRUE SKIP_PRECOMPILE_HEADERS ON)
     endfunction()
+    endif()
 endif()
 
 # sa2-nx: the shader steps run Python (the early alpha pass, and the host shaders' deko3d blobs on the Switch build):
@@ -165,7 +175,9 @@ target_link_libraries(mgr_renut_gpu PRIVATE rex::runtime)
 if(REXGLUE_PLATFORM_SWITCH AND PLUME_DEKO3D)
     # banjo-nx (2026-10-17): the deko3d back end's glue and the game shaders' GLSL package (docs/deko3d-renderer.md).
     target_sources(mgr_renut_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_deko3d.cpp")
-    if(NOT MGR_RENUT_RELEASE_SHADERS OR EXISTS "${BANJO_DEKO3D_GLSL_CPP}")
+    if(MGR_SD_SHADERS)
+        message(STATUS "mgr: no GLSL package built in (MGR_SD_SHADERS): cache/deko3d_glsl.bin, built at the first start")
+    elseif(NOT MGR_RENUT_RELEASE_SHADERS OR EXISTS "${BANJO_DEKO3D_GLSL_CPP}")
         target_sources(mgr_renut_gpu PRIVATE "${BANJO_DEKO3D_GLSL_CPP}")
         set_source_files_properties("${BANJO_DEKO3D_GLSL_CPP}" PROPERTIES GENERATED TRUE SKIP_PRECOMPILE_HEADERS ON)
     elseif(MGR_RENUT_RELEASE_SHADERS)
@@ -179,7 +191,7 @@ if(COMMAND rexglue_apply_target_settings)
     rexglue_apply_target_settings(mgr_renut_gpu)
 endif()
 renut_gpu_setup(mgr_renut_gpu)
-if(REXGLUE_PLATFORM_SWITCH2 AND NOT MGR_DRAKO3D AND MGR_SD_SHADERS)
+if(REXGLUE_PLATFORM_SWITCH2 AND MGR_SD_SHADERS)
     include("${CMAKE_SOURCE_DIR}/../switch2/shaderkit/shaderkit.cmake")
 endif()
 target_compile_definitions(mgr_renut_gpu PRIVATE MGR_RENUT_RENDERER=1 SA2_RENUT_RENDERER=1)

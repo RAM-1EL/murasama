@@ -18,6 +18,9 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/shaders/shader_cache.h"  // peggle2-nx: MissingGameShaders
+#if defined(MGR_SD_DEKO3D)
+#include "sd_shaders.h"  // switch2/shaderkit: the package built from the player's data000.cpk at the first start
+#endif
 
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>
@@ -98,8 +101,21 @@ bool Attach(Package &p, const uint8_t *base, size_t size, const char *what) {
 }
 
 Packages &Open() {
+#if defined(MGR_SD_DEKO3D)
+  // Switch 2 port: the package is the one the first start builds on the SD card (sd_shaders.h), before the guest
+  // starts; a call before that (the renderer's start) finds none and does not latch.
+  if (!mgr::sd_shaders::Ready())
+    return g_packages;
+#endif
   std::call_once(g_packages.once, [] {
     Packages &all = g_packages;
+#if defined(MGR_SD_DEKO3D)
+    const uint8_t *sd = nullptr;
+    size_t sd_size = 0;
+    if (mgr::sd_shaders::Deko3DPackage(sd, sd_size) && Attach(all.source[0], sd, sd_size, "cache/deko3d_glsl.bin"))
+      REXLOG_INFO("[deko3d] GLSL package cache/deko3d_glsl.bin: {} shaders, {} KB", all.source[0].header->count,
+                  sd_size >> 10);
+#else
     // peggle2-nx: deko3d_glsl.bin beside the NRO first.
     const std::string path = NextToExecutable("deko3d_glsl.bin").string();
     if (FILE *f = std::fopen(path.c_str(), "rb")) {
@@ -116,6 +132,7 @@ Packages &Open() {
       if (Attach(p, p.file.data(), p.file.size(), path.c_str()))
         REXLOG_INFO("[deko3d] GLSL package {}: {} shaders, {} KB", path, p.header->count, p.size >> 10);
     }
+#endif
     if (&g_deko3dGlslPackageSize != nullptr && g_deko3dGlslPackageSize >= sizeof(PackageHeader) &&
         Attach(all.source[1], g_deko3dGlslPackage, g_deko3dGlslPackageSize, "the NRO's GLSL package"))
       REXLOG_INFO("[deko3d] GLSL package: {} shaders, {} KB in the NRO", all.source[1].header->count,
@@ -235,6 +252,11 @@ bool PackageScales() {
   // installer page) has every texture's scale code folded to 0: drawn above 1x, its shaders would take host texel
   // sizes for guest ones. The passes leave the code's read, "(... >> 26u) & 7u", in every shader that has one (SA2:
   // 5 pixel shaders without scale1, none with it), so a package scales when each package in use has it somewhere.
+#if defined(MGR_SD_DEKO3D)
+  // Switch 2 port: not decided before the first start's package exists (Open does not latch then).
+  if (!mgr::sd_shaders::Ready())
+    return false;
+#endif
   static const bool scales = [] {
     Packages &all = Open();
     static constexpr char kScaleCode[] = ">> 26u) & 7u";
