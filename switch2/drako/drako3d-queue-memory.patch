@@ -1,0 +1,23 @@
+diff --git a/source/ampere/dk_queue.cpp b/source/ampere/dk_queue.cpp
+index 52a4770..3e54e50 100644
+--- a/source/ampere/dk_queue.cpp
++++ b/source/ampere/dk_queue.cpp
+@@ -364,8 +364,17 @@ void Queue::onCmdBufAddMem(size_t minReqSize)
+ 		shouldAddMem = true;
+ 	else
+ 	{
++		// flush() only adds memory when it has something to kick off. When everything was already kicked off
++		// (auto-kick) and nothing was written since, it does nothing: add the memory here in that case.
++		// If a fence is due, emit it, which gives flush() something to kick off.
++		bool isIdle = !m_gpuChannel.num_entries && !hasPendingCommands();
++		if (isIdle && getSizeSinceLastFenceFlush() >= m_cmdBufPerFenceSliceSize)
++		{
++			flushRing();
++			isIdle = false;
++		}
+ 		flush();
+-		shouldAddMem = minReqSize > m_cmdBufPerFenceSliceSize;
++		shouldAddMem = isIdle || minReqSize > m_cmdBufPerFenceSliceSize;
+ 	}
+ 	if (shouldAddMem)
+ 	{

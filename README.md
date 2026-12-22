@@ -171,6 +171,10 @@ cmake -S app -B out/nx2-drako3d -G Ninja -DCMAKE_BUILD_TYPE=Release -DREXSDK_DIR
 ninja -C out/nx2-drako3d sa2
 ```
 
+Since 1.1.1 the release NROs use drako3d 0.5.1 with `switch2/drako/drako3d-queue-memory.patch`: without it, drako3d can
+close the game in heavy scenes (`DkResult_OutOfMemory`, its queue running out of command memory). Apply it to drako3d's
+sources (`git apply`) before building and installing it.
+
 It needs ounce-devkit's `libdrako3d.a`, `libuam2rt.a` and `uam2` (`-DBANJO_DEKO3D_UAM=...` if it is elsewhere than
 `$DEVKITPRO/tools/bin`). With `MGR_SD_SHADERS=ON` the console also makes the GLSL uam2rt compiles, at the first start
 (`cache/deko3d_glsl.bin`): SPIRV-Cross, then a C++ port of `tools/deko3d_glsl.py` (`switch2/shaderkit/deko3d_glsl.cpp`;

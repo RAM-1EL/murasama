@@ -63,7 +63,7 @@ submodules into `sdk/thirdparty`.
 | [glslang](https://github.com/KhronosGroup/glslang) | BSD-3-Clause and others (see its LICENSE.txt) |
 | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | Apache-2.0 |
 | [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) (drako3d build; fetched by `switch2/shaderkit/build.sh fetch`) | Apache-2.0 |
-| [drako3d](https://github.com/ouncebrew/drako3d) by fincs and PalindromicBreadLoaf, from ounce-devkit (drako3d build) | zlib License |
+| [drako3d](https://github.com/ouncebrew/drako3d) by fincs and PalindromicBreadLoaf, from ounce-devkit (drako3d build), modified: `switch2/drako/drako3d-queue-memory.patch` | zlib License |
 | [uam2](https://github.com/ouncebrew/uam2)'s `libuam2rt` by fincs and PalindromicBreadLoaf, from ounce-devkit (drako3d build), with parts of [Mesa](https://mesa3d.org) and Rust crates | zlib License; MIT (Mesa); MIT or Apache-2.0 (the crates, see uam2's subprojects) |
 | [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers), [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | MIT, Apache-2.0 |
 | [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) | MIT |
